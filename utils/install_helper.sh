@@ -10,11 +10,14 @@ bindir="$2"
 sbindir="$1"
 prefix="${MESON_INSTALL_DESTDIR_PREFIX}"
 
-# Path of $2 relative to directory $1, both absolute. Plain sh, so it
-# also works where ln has no --relative (BusyBox, BSD).
+mkdir -p "${prefix}/${sbindir}" "${prefix}/${bindir}"
+
+# Path of file $2 relative to directory $1, from their physical locations as
+# GNU ln --relative uses, but in plain sh: BusyBox and BSD ln have no
+# --relative. Both directories exist, so cd -P resolves ".", ".." and links.
 relative() {
-    from=$(printf '%s\n' "$1" | sed 's|//*|/|g; s|/$||')
-    to=$(printf '%s\n' "$2" | sed 's|//*|/|g')
+    from=$(cd -P -- "$1" && pwd -P)
+    to="$(cd -P -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
     common="$from" up=""
     while [ "${to#"$common"/}" = "$to" ]; do
         common="${common%/*}"
@@ -22,8 +25,6 @@ relative() {
     done
     printf '%s%s\n' "$up" "${to#"$common"/}"
 }
-
-mkdir -p "${prefix}/${sbindir}"
 
 target=$(relative "${prefix}/${sbindir}" "${prefix}/${bindir}/sshfs")
 
