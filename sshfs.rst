@@ -40,6 +40,17 @@ By default, only the mounting user will be able to access the filesystem. Access
 users can be enabled by passing ``-o allow_other``. In this case you most likely also
 want to use ``-o default_permissions``.
 
+Note that SSHFS cannot preserve ownership when a file or directory is created. Creation
+is performed by the remote SFTP server under the credentials that were used to log in, so
+the new object is always owned by that remote user. Options such as ``-o idmap=``, ``-o
+uidfile=`` and ``-o gidfile=`` only translate ownership information reported by the
+server, and are applied to explicit ``chown`` requests; they are not applied when an
+object is created. For example, when mounting as ``root@host`` with ``-o allow_other -o
+default_permissions``, files created by any local user will still be owned by ``root`` on
+the remote side. This can also make operations that create a file and then change its
+attributes as a different local user (such as ``touch``) fail with ``Permission
+denied``.
+
 It is recommended to run SSHFS as regular user (not as root).  For this to work the
 mountpoint must be owned by the user.  If username is omitted SSHFS will use the local
 username. If the directory is omitted, SSHFS will mount the (remote) home directory.  If
