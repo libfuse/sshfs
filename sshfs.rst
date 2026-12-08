@@ -207,24 +207,28 @@ Options
    Enables (*yes*) or disables (*no*) the SSHFS directory cache.  The
    directory cache holds the names of directory entries. Enabling it
    allows `readdir(3)` system calls to be processed without network
-   access.
+   access. The default is *yes*. The older *cache=yes* and *cache=no*
+   spellings are accepted as compatibility aliases.
 
 -o dcache_max_size=N
-   sets the maximum size of the directory cache.
+   sets the maximum size of the directory cache. The default is 10000.
 
 -o dcache_timeout=N
-   sets timeout for directory cache in seconds.
+   sets timeout for directory cache in seconds. The default is 20
+   seconds. This value is also the default for the more specific
+   timeouts below.
 
 -o dcache_{stat,link,dir}_timeout=N
    sets separate timeout for {attributes, symlinks, names} in  the
-   directory cache.
+   directory cache. All default to the value of *dcache_timeout*.
 
 -o dcache_clean_interval=N
    sets the interval for automatic cleaning of the directory cache.
+   The default is 60 seconds.
 
 -o dcache_min_clean_interval=N
    sets the interval for forced cleaning of the directory cache
-   when full.
+   when full. The default is 5 seconds.
 
 -o direct_io
    This option disables the use of page cache (file content cache) in
@@ -242,7 +246,8 @@ Options
 -o max_conns=N
    sets the maximum number of simultaneous SSH connections
    to use. Each connection is established with a separate SSH process.
-   The primary purpose of this feature is to improve the responsiveness of the
+   The default is 1 (a single connection). The primary purpose of this
+   feature is to improve the responsiveness of the
    file system during large file transfers. When using more than once
    connection, the *password_stdin* and *passive* options can not be
    used, and the *buflimit* workaround is not supported.
