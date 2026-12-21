@@ -374,6 +374,7 @@ struct sshfs {
 	pthread_mutex_t lock;
 	unsigned int randseed;
 	int max_conns;
+	unsigned max_threads;
 	char *vsock;
 	struct conn *conns;
 	int ptyfd;
@@ -531,6 +532,7 @@ static struct fuse_opt sshfs_opts[] = {
 	SSHFS_OPT("dir_cache=no",  dir_cache, 0),
 	SSHFS_OPT("direct_io",  direct_io, 1),
 	SSHFS_OPT("max_conns=%u",  max_conns, 1),
+	SSHFS_OPT("max_threads=%u", max_threads, 0),
 	SSHFS_OPT("vsock=%s",      vsock, 0),
 
 	SSHFS_OPT("-h",		show_help, 1),
@@ -3925,6 +3927,7 @@ static void usage(const char *progname)
 "    -o no_check_root       don't check for existence of 'dir' on server\n"
 "    -o password_stdin      read password from stdin (only for pam_mount!)\n"
 "    -o max_conns=N         open parallel SSH connections\n"
+"    -o max_threads=N       max. number of worker threads, 1 to 64 (default: 16)\n"
 "    -o vsock=CID:PORT      connect to the given vsock\n"
 "    -o SSHOPT=VAL          ssh options (see man ssh_config)\n"
 "\n"
@@ -4491,6 +4494,7 @@ int main(int argc, char *argv[])
 	sshfs.ssh_ver = 2;
 	sshfs.progname = argv[0];
 	sshfs.max_conns = 1;
+	sshfs.max_threads = 16;
 	sshfs.ptyfd = -1;
 	sshfs.dir_cache = 1;
 	sshfs.contain_symlinks = 1;
@@ -4618,6 +4622,16 @@ int main(int argc, char *argv[])
 		exit(1);
 	}
 
+	/*
+	 * With workaround=buflimit, writers that wait count towards the limit of
+	 * 8 MiB. If they alone exceeded it, they would wait forever. Each has up to
+	 * 64 KiB plus a header, so this has to stay below 128.
+	 */
+	if (sshfs.max_threads < 1 || sshfs.max_threads > 64) {
+		fprintf(stderr, "value of max_threads option must be between 1 and 64\n");
+		exit(1);
+	}
+
 	sshfs.conns = g_new0(struct conn, sshfs.max_conns);
 	for (i = 0; i < sshfs.max_conns; i++) {
 		sshfs.conns[i].rfd = -1;
@@ -4740,8 +4754,22 @@ int main(int argc, char *argv[])
 
 	if (sshfs.singlethread)
 		res = fuse_loop(fuse);
-	else
+	else {
+#if FUSE_USE_VERSION >= 312
+		/* libfuse 3.12+ stops at 10 threads by default */
+		struct fuse_loop_config *config = fuse_loop_cfg_create();
+		if (config == NULL) {
+			fprintf(stderr, "failed to allocate memory\n");
+			res = -1;
+		} else {
+			fuse_loop_cfg_set_max_threads(config, sshfs.max_threads);
+			res = fuse_loop_mt(fuse, config);
+			fuse_loop_cfg_destroy(config);
+		}
+#else
 		res = fuse_loop_mt(fuse, 0);
+#endif
+	}
 
 	if (res != 0)
 		res = 1;
