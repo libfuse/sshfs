@@ -1080,6 +1080,65 @@ def test_changes_overtake_listing(tmpdir, capfd):
         assert os.lstat(reopened).st_size == 0
 
 
+def test_listing_overtakes_queued_write(tmpdir, capfd):
+    with _holding_mount(tmpdir, capfd) as (mnt_dir, src_dir, hold_dir):
+        name = name_generator()
+        with open(pjoin(src_dir, name), "wb") as fh:
+            fh.write(b"x")
+        mnt_name = pjoin(mnt_dir, name)
+
+        # The listing goes over the other connection and has the old size.  It
+        # arrives before the write is done in the first round, and after the
+        # file is closed in the second.
+        size = 1
+        for late_reply in (False, True):
+            os.mkdir(pjoin(mnt_dir, name_generator()))  # forget the listing
+            writes = Hold(hold_dir, "request6")  # SSH_FXP_WRITE
+            fd = os.open(mnt_name, os.O_WRONLY | os.O_APPEND)
+            try:
+                os.write(fd, b"y" * 1000)  # queued, the server has not seen it
+                size += 1000
+                if late_reply:
+                    hold, listing = _start_held_listing(mnt_dir, hold_dir)
+                else:
+                    assert name in os.listdir(mnt_dir)
+                    writes.release()
+                    assert os.lstat(mnt_name).st_size == size
+            finally:
+                writes.release()
+                os.close(fd)  # waits for the write
+            if late_reply:
+                hold.release()
+                assert name in listing.result(timeout=30)
+            assert os.lstat(mnt_name).st_size == size
+
+
+def test_relisting_overtakes_queued_write(tmpdir, capfd):
+    with _holding_mount(tmpdir, capfd) as (mnt_dir, src_dir, hold_dir):
+        name = name_generator()
+        with open(pjoin(src_dir, name), "wb") as fh:
+            fh.write(b"x")
+        mnt_name = pjoin(mnt_dir, name)
+
+        fd = os.open(mnt_name, os.O_WRONLY | os.O_APPEND)
+        # Opened after the file, so it gets the other connection
+        dir_fd = os.open(mnt_dir, os.O_RDONLY)
+        writes = None
+        try:
+            assert name in os.listdir(dir_fd)
+            os.mkdir(pjoin(mnt_dir, name_generator()))  # forget the listing
+            writes = Hold(hold_dir, "request6")  # SSH_FXP_WRITE
+            os.write(fd, b"y" * 1000)  # queued, the server has not seen it
+            assert name in os.listdir(dir_fd)  # starts over, like rewinddir()
+            writes.release()
+            assert os.lstat(mnt_name).st_size == 1001
+        finally:
+            if writes:
+                writes.release()
+            os.close(dir_fd)
+            os.close(fd)
+
+
 def test_direct_io(tmpdir, capfd):
     capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
     mount_process, mnt_dir, src_dir = _mount_sshfs(tmpdir, ["direct_io"])

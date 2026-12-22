@@ -204,10 +204,11 @@
    This problem is again hard in general, but solvable since we only have to worry about
    the effects of pending write() calls. For rename() and link(), it does not matter if a
    pending write is executed before or after the operation. For readdir(), it is possible
-   that a pending write() will change the length of the file. However, SSHFS currently
-   does not return attribute information for readdir(), so this does not pose problems
-   either. Should SSHFS implement a readdirplus() handler (which provides file names and
-   attributes) this is a problem that will need to be solved.
+   that a pending write() will change the length of the file. SSHFS does not return
+   attribute information for readdir(), but it does cache it, except for files that have
+   pending writes when the listing is requested. Should SSHFS implement a readdirplus()
+   handler (which provides file names and attributes) this is a problem that will need to
+   be solved.
 */
 
 
@@ -306,6 +307,8 @@ struct read_chunk {
 
 struct conntab_entry {
 	unsigned refcount;
+	/* asynchronous writes without a reply, through any handle */
+	unsigned pending_writes;
 	struct conn *conn;
 };
 
@@ -2430,6 +2433,30 @@ static int sftp_readdir_sync(struct conn *conn, struct buffer *handle,
 	return err;
 }
 
+/*
+ * A listing can overtake writes that are still queued on another connection, and
+ * then has the old sizes of these files.  Mark them as changed before asking for
+ * it, but after cache_readdir() has read the counter.  Then the old sizes are not
+ * cached, however late they arrive.  Some servers read the sizes when they open
+ * the directory, so this has to come before OPENDIR.
+ */
+static void invalidate_pending_writes(void)
+{
+	GHashTableIter iter;
+	gpointer path, ce;
+
+	if (sshfs.max_conns == 1 || !sshfs.dir_cache)
+		return;
+
+	pthread_mutex_lock(&sshfs.lock);
+	g_hash_table_iter_init(&iter, sshfs.conntab);
+	while (g_hash_table_iter_next(&iter, &path, &ce)) {
+		if (((struct conntab_entry *) ce)->pending_writes > 0)
+			cache_invalidate(path);
+	}
+	pthread_mutex_unlock(&sshfs.lock);
+}
+
 static int sshfs_opendir(const char *path, struct fuse_file_info *fi)
 {
 	int err;
@@ -2441,7 +2468,9 @@ static int sshfs_opendir(const char *path, struct fuse_file_info *fi)
 	if(handle == NULL)
 		return -ENOMEM;
 
-	// Commutes with pending write(), so we can use any connection
+	// Commutes with pending write() except for the file sizes, so we can
+	// use any connection
+	invalidate_pending_writes();
 	conn = get_conn(NULL, NULL);
 	buf_init(&buf, 0);
 	buf_add_path(&buf, path);
@@ -2484,6 +2513,7 @@ static int sshfs_reopen_dir(struct dir_handle *handle, const char *path)
 		buf_clear(&handle->buf);
 		handle->has_handle = 0;
 	}
+	invalidate_pending_writes();
 	buf_init(&buf, 0);
 	buf_add_path(&buf, path);
 	err = sftp_request(handle->conn, SSH_FXP_OPENDIR, &buf,
@@ -3027,8 +3057,7 @@ static int sshfs_open_common(const char *path, mode_t mode,
 	if (sshfs.max_conns > 1) {
 		ce = g_hash_table_lookup(sshfs.conntab, path);
 		if (!ce) {
-			ce = g_malloc(sizeof(struct conntab_entry));
-			ce->refcount = 0;
+			ce = g_new0(struct conntab_entry, 1);
 			ce->conn = get_conn(NULL, NULL);
 			g_hash_table_insert(sshfs.conntab, g_strdup(path), ce);
 		}
@@ -3433,6 +3462,8 @@ static void sshfs_write_begin(struct request *req)
 {
 	struct sshfs_file *sf = (struct sshfs_file *) req->data;
 	list_add(&req->list, &sf->write_reqs);
+	if (sf->ce)
+		sf->ce->pending_writes++;
 }
 
 static void sshfs_write_end(struct request *req)
@@ -3451,6 +3482,8 @@ static void sshfs_write_end(struct request *req)
 		}
 	}
 	list_del(&req->list);
+	if (sf->ce)
+		sf->ce->pending_writes--;
 	pthread_cond_broadcast(&sf->write_finished);
 }
 
