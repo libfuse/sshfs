@@ -1877,7 +1877,7 @@ static int sftp_check_root(struct conn *conn, const char *base_path)
 	buf_init(&buf, 0);
 	buf_add_string(&buf, remote_dir);
 	buf_to_iov(&buf, &iov[0]);
-	if (sftp_send_iov(conn, SSH_FXP_LSTAT, id, iov, 1) == -1)
+	if (sftp_send_iov(conn, SSH_FXP_STAT, id, iov, 1) == -1)
 		goto out;
 	buf_clear(&buf);
 	if (sftp_read(conn, &type, &buf) == -1)
@@ -3666,9 +3666,12 @@ static int sshfs_getattr(const char *path, struct stat *stbuf,
 
 	buf_init(&buf, 0);
 	if(sf == NULL) {
+		/* The mount root is a directory, even if base_path is a symlink */
+		int follow = sshfs.follow_symlinks || !path[1];
+
 		buf_add_path(&buf, path);
 		err = sftp_request(get_conn(sf, path),
-				   sshfs.follow_symlinks ? SSH_FXP_STAT : SSH_FXP_LSTAT,
+				   follow ? SSH_FXP_STAT : SSH_FXP_LSTAT,
 				   &buf, SSH_FXP_ATTRS, &outbuf);
 	}
 	else {

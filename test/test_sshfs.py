@@ -1044,6 +1044,47 @@ def test_contain_symlinks(tmpdir, capfd) -> None:
         assert exc_info.value.errno == errno.EPERM
 
 
+@pytest.mark.parametrize("extra_opts", [[], ["follow_symlinks"]])
+def test_mount_symlink(tmpdir, capfd, extra_opts) -> None:
+    """The remote directory itself may be a symlink to a directory."""
+
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+    _check_ssh_localhost()
+
+    mnt_dir = str(tmpdir.mkdir("mnt"))
+    src_dir = str(tmpdir.mkdir("src"))
+    link = str(tmpdir.join("link"))
+    chain = str(tmpdir.join("chain"))
+    file_link = str(tmpdir.join("file_link"))
+
+    with open(pjoin(src_dir, "file"), "w") as f:
+        f.write("hello")
+    os.symlink("..", pjoin(src_dir, "dotdot"))
+    os.symlink("src", link)
+    os.symlink("link", chain)
+    os.symlink("src/file", file_link)
+
+    for path in (link, chain):
+        with _sshfs_mount(path, mnt_dir, extra_opts):
+            assert stat.S_ISDIR(os.lstat(mnt_dir).st_mode)
+            assert sorted(os.listdir(mnt_dir)) == ["dotdot", "file"]
+            with open(pjoin(mnt_dir, "file")) as f:
+                assert f.read() == "hello"
+
+            # Only the root is followed, links below it are still contained
+            if not extra_opts:
+                with pytest.raises(OSError) as exc_info:
+                    os.readlink(pjoin(mnt_dir, "dotdot"))
+                assert exc_info.value.errno == errno.EPERM
+
+    # A symlink to anything but a directory is still refused
+    cmdline = base_cmdline + [
+        pjoin(basename, "sshfs"), "-f", f"localhost:{file_link}", mnt_dir,
+    ]
+    assert subprocess.run(cmdline, timeout=10).returncode != 0
+    assert "file_link: Not a directory" in capfd.readouterr().err
+
+
 def test_no_contain_symlinks(tmpdir, capfd) -> None:
     """Opt-out: symlinks pass through and actually resolve."""
 
