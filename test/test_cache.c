@@ -610,6 +610,8 @@ static void reset_state(void)
 	cache.min_clean_interval_secs = 5;
 	cache.last_cleaned = T0;
 	cache.write_ctr = 0;
+	cache.last_write = 0;
+	memset(cache.changed, 0, sizeof(cache.changed));
 	mk_dir("/");
 }
 
@@ -1385,7 +1387,7 @@ static void test_write_guard_readdir(void)
 	CHECK(S_ISREG(l.mode[b]) && l.ino[b] == ino_b && l.size[b] == 2);
 }
 
-/* ---- calls in flight across operations that do not bump write_ctr ---- */
+/* ---- calls in flight across operations other than write ---- */
 
 static void hook_mkdir_new(void)
 {
@@ -1404,17 +1406,9 @@ static void hook_replace_link(void)
 }
 
 /*
- * A reply that is in flight when a modifying operation purges its path is
- * installed after the purge, and then served until its timeout.  Only
- * cache_write() advances write_ctr, and cache_add_dir() and cache_add_link()
- * do not check it at all.
- *
- * These are gaps in the cache layer, shown by running the two calls in an
- * order the cache cannot rule out.  Whether a mount can produce that order
- * differs: on one Linux mount the VFS locks serialise readdir and mkdir in a
- * directory, so that pair is probably out of reach there, while a getattr or a
- * readdir racing a chmod of an entry is plausibly reachable, with a window of
- * about one round trip.  None of this has been reproduced on a mount.
+ * A reply that is in flight when its path is changed may be old, so it must not
+ * be cached.  On a mount this happened with a readdir racing a chmod or truncate
+ * of an entry.
  */
 static void test_race_readdir_mkdir(void)
 {
@@ -1431,7 +1425,7 @@ static void test_race_readdir_mkdir(void)
 
 	REQUIRE(do_readdir("/d", 0, &l) == 0);
 	CHECK(listing_has(&l, "a") && listing_has(&l, "b"));
-	XCHECK(listing_has(&l, "new"));
+	CHECK(listing_has(&l, "new"));
 }
 
 static void test_race_getattr_chmod(void)
@@ -1449,7 +1443,7 @@ static void test_race_getattr_chmod(void)
 
 	perm = perm_of("/f");
 	CHECK(perm == 0644 || perm == 0600);
-	XCHECK(perm == 0600);
+	CHECK(perm == 0600);
 }
 
 static void test_race_readdir_chmod(void)
@@ -1467,7 +1461,7 @@ static void test_race_readdir_chmod(void)
 
 	perm = perm_of("/d/a");
 	CHECK(perm == 0644 || perm == 0600);
-	XCHECK(perm == 0600);
+	CHECK(perm == 0600);
 }
 
 static void test_race_readlink(void)
@@ -1483,7 +1477,87 @@ static void test_race_readlink(void)
 
 	REQUIRE(ops->readlink("/l", buf, sizeof(buf)) == 0);
 	CHECK(strcmp(buf, "target-A") == 0 || strcmp(buf, "target-B") == 0);
-	XCHECK(strcmp(buf, "target-B") == 0);
+	CHECK(strcmp(buf, "target-B") == 0);
+}
+
+/* Only the path that changed is affected, unless the change is a write. */
+static void test_change_elsewhere_in_flight(void)
+{
+	struct listing l;
+
+	mk_dir("/d");
+	mk_file("/d/a", 1);
+	mk_file("/d/b", 1);
+	hook_path = "/d/a";
+	hook_readdir = hook_chmod;
+
+	REQUIRE(do_readdir("/d", 0, &l) == 0);
+	CHECK(!probe("/d/b"));
+	CHECK(!probe_dir("/d"));
+}
+
+/* What sshfs does for open() with O_TRUNC, which has no cache_truncate() */
+static void truncate_and_replace(const char *path, uint64_t wrctr)
+{
+	struct stat st;
+
+	(void) fake_truncate(path, 0, NULL);
+	(void) fake_getattr(path, &st, NULL);
+	cache_replace_attr(path, &st, wrctr);
+}
+
+static void hook_open_trunc(void)
+{
+	truncate_and_replace("/d/a", cache_get_write_ctr());
+}
+
+static void test_replace_attr_readdir(void)
+{
+	struct listing l;
+
+	mk_dir("/d");
+	mk_file("/d/a", 5);
+	hook_readdir = hook_open_trunc;
+
+	/* the listing in flight still has the old size */
+	REQUIRE(do_readdir("/d", 0, &l) == 0);
+	CHECK(!probe("/d/a"));
+	CHECK(size_of("/d/a") == 0);
+}
+
+static void test_replace_attr_overlap(void)
+{
+	uint64_t w;
+
+	mk_file("/f", 5);
+	w = cache_get_write_ctr();
+	REQUIRE(ops->chmod("/f", 0600, NULL) == 0);
+	REQUIRE(size_of("/f") == 5);
+	truncate_and_replace("/f", w);
+
+	/* not stored, may be from before the chmod; the old size is gone too */
+	CHECK(cache_lookup("/f") == NULL);
+}
+
+static void test_shared_slot(void)
+{
+	char other[32];
+	struct stat st;
+	uint64_t w;
+	int i = 0;
+
+	do {
+		snprintf(other, sizeof(other), "/x%d", i++);
+	} while (cache_changed_slot(other) != cache_changed_slot("/f"));
+
+	memset(&st, 0, sizeof(st));
+	st.st_mode = S_IFREG | 0644;
+	w = cache_get_write_ctr();
+	cache_invalidate(other);
+	cache_add_attr("/f", &st, w);
+	CHECK(cache_lookup("/f") == NULL);
+	cache_add_attr("/f", &st, cache_get_write_ctr());
+	CHECK(cache_lookup("/f") != NULL);
 }
 
 /*
@@ -1707,18 +1781,20 @@ static const struct tcase cases[] = {
 	  test_write_guard_api, NULL },
 	{ "write counter: readdir in flight across a write drops child attrs",
 	  test_write_guard_readdir, NULL },
-	{ "stale install: readdir in flight across mkdir (cache layer only)",
-	  test_race_readdir_mkdir,
-	  "cache_add_dir has no generation check; one Linux mount serialises this pair" },
-	{ "stale install: getattr in flight across chmod",
-	  test_race_getattr_chmod,
-	  "only write bumps write_ctr; chmod purges before cache_add_attr" },
-	{ "stale install: readdir in flight across chmod of an entry",
-	  test_race_readdir_chmod,
-	  "only write bumps write_ctr; chmod purges before cache_dirfill" },
-	{ "stale install: readlink in flight across a symlink replacement",
-	  test_race_readlink,
-	  "cache_add_link has no generation check; unlink+symlink purge before it" },
+	{ "in flight: readdir across mkdir", test_race_readdir_mkdir, NULL },
+	{ "in flight: getattr across chmod", test_race_getattr_chmod, NULL },
+	{ "in flight: readdir across chmod of an entry",
+	  test_race_readdir_chmod, NULL },
+	{ "in flight: readlink across a symlink replacement",
+	  test_race_readlink, NULL },
+	{ "in flight: readdir across a truncating open",
+	  test_replace_attr_readdir, NULL },
+	{ "in flight: truncating open across another change",
+	  test_replace_attr_overlap, NULL },
+	{ "in flight: a change elsewhere does not affect a listing",
+	  test_change_elsewhere_in_flight, NULL },
+	{ "in flight: a path sharing a slot only causes a refetch",
+	  test_shared_slot, NULL },
 	{ "stale alias: hard link name cached across a change via another name",
 	  test_stale_hard_link_alias,
 	  "cache_truncate purges only the path it is given; the cache is keyed by path" },

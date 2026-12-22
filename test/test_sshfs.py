@@ -10,11 +10,13 @@ import subprocess
 import ctypes
 import os
 import sys
+import time
 import pytest
 import stat
 import shutil
 import filecmp
 import errno
+from concurrent.futures import ThreadPoolExecutor
 from tempfile import NamedTemporaryFile
 from contextlib import contextmanager
 from util import (
@@ -951,6 +953,131 @@ def test_follow_symlinks(tmpdir, capfd):
         raise
     else:
         umount(mount_process, mnt_dir)
+
+
+# Passes everything between sshfs and sftp-server, but holds back requests of a
+# type while a file "request<type>" exists in the hold directory, and replies
+# while "reply<type>" does.  A file with ".held" appended shows that there is one.
+HOLDING_SERVER = """#!{python}
+import os, struct, subprocess, sys, time
+
+def forward(src, dst, name):
+    while True:
+        head = src.read(4)
+        if len(head) < 4:
+            break
+        body = src.read(struct.unpack(">I", head)[0])
+        hold = os.path.join({hold_dir!r}, name + str(body[0]))
+        if os.path.exists(hold):
+            open(hold + ".held", "w").close()
+            deadline = time.time() + 30
+            while os.path.exists(hold):
+                if time.time() > deadline:
+                    os._exit(1)
+                time.sleep(0.01)
+        dst.write(head + body)
+        dst.flush()
+
+server = subprocess.Popen([{server!r}], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+if os.fork() == 0:
+    server.stdin.close()
+    forward(server.stdout, sys.stdout.buffer, "reply")
+    os._exit(0)
+forward(sys.stdin.buffer, server.stdin, "request")
+server.stdin.close()
+os.wait()
+"""
+
+
+class Hold:
+    """Holds back one type of SFTP request or reply"""
+
+    def __init__(self, hold_dir, what):
+        self.path = str(hold_dir.join(what))
+        open(self.path, "w").close()
+
+    def wait(self):
+        deadline = time.time() + 30
+        while not os.path.exists(self.path + ".held"):
+            assert time.time() < deadline, "nothing to hold"
+            time.sleep(0.01)
+
+    def release(self):
+        if os.path.exists(self.path):
+            os.unlink(self.path)
+
+
+@contextmanager
+def _holding_mount(tmpdir, capfd):
+    """Mount through HOLDING_SERVER
+
+    There are two connections, because one that is held blocks everything on it.
+    """
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+    for server in (
+        "/usr/lib/openssh/sftp-server",
+        "/usr/libexec/openssh/sftp-server",
+        "/usr/libexec/sftp-server",
+        "/usr/lib/ssh/sftp-server",
+    ):
+        if os.path.exists(server):
+            break
+    else:
+        pytest.skip("sftp-server not found")
+
+    hold_dir = tmpdir.mkdir("hold")
+    script = tmpdir.join("holding_server")
+    script.write(
+        HOLDING_SERVER.format(
+            python=sys.executable, server=server, hold_dir=str(hold_dir)
+        )
+    )
+    script.chmod(0o755)
+
+    mount_process, mnt_dir, src_dir = _mount_sshfs(
+        tmpdir, ["max_conns=2", f"sftp_server={script}"]
+    )
+    try:
+        yield mnt_dir, src_dir, hold_dir
+    except Exception:
+        shutil.rmtree(str(hold_dir))
+        cleanup(mount_process, mnt_dir)
+        raise
+    else:
+        umount(mount_process, mnt_dir)
+
+
+def _start_held_listing(mnt_dir, hold_dir):
+    """List mnt_dir in a thread, return once the server's reply is held"""
+    hold = Hold(hold_dir, "reply104")  # SSH_FXP_NAME
+    pool = ThreadPoolExecutor(1)
+    listing = pool.submit(os.listdir, mnt_dir)
+    pool.shutdown(wait=False)
+    hold.wait()
+    return hold, listing
+
+
+def test_changes_overtake_listing(tmpdir, capfd):
+    with _holding_mount(tmpdir, capfd) as (mnt_dir, src_dir, hold_dir):
+        names = [name_generator() for _ in range(3)]
+        for name in names:
+            with open(pjoin(src_dir, name), "wb") as fh:
+                fh.write(b"x" * 1000)
+            os.chmod(pjoin(src_dir, name), 0o644)
+        chmodded, truncated, reopened = (pjoin(mnt_dir, name) for name in names)
+        for path in (chmodded, truncated, reopened):
+            assert os.lstat(path).st_size == 1000
+
+        hold, listing = _start_held_listing(mnt_dir, hold_dir)
+        os.chmod(chmodded, 0o600)
+        os.truncate(truncated, 10)
+        os.close(os.open(reopened, os.O_WRONLY | os.O_TRUNC))
+        hold.release()  # the old attributes arrive now
+        assert set(names) <= set(listing.result(timeout=30))
+
+        assert stat.S_IMODE(os.lstat(chmodded).st_mode) == 0o600
+        assert os.lstat(truncated).st_size == 10
+        assert os.lstat(reopened).st_size == 0
 
 
 def test_direct_io(tmpdir, capfd):
