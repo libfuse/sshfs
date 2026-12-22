@@ -3069,8 +3069,13 @@ static int sshfs_open_common(const char *path, mode_t mode,
 	}
 
 	if (!err) {
-		if (sshfs.dir_cache)
-			cache_add_attr(path, &stbuf, wrctr);
+		if (sshfs.dir_cache) {
+			/* cache_truncate() is not called for this */
+			if (fi->flags & O_TRUNC)
+				cache_replace_attr(path, &stbuf, wrctr);
+			else
+				cache_add_attr(path, &stbuf, wrctr);
+		}
 		buf_finish(&sf->handle);
 		fi->fh = (unsigned long) sf;
 	} else {

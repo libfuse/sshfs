@@ -19,6 +19,7 @@
 #define DEFAULT_MAX_CACHE_SIZE 10000
 #define DEFAULT_CACHE_CLEAN_INTERVAL_SECS 60
 #define DEFAULT_MIN_CACHE_CLEAN_INTERVAL_SECS 5
+#define CHANGE_SLOTS 65536
 
 struct cache {
 	int on;
@@ -32,7 +33,12 @@ struct cache {
 	GHashTable *table;
 	pthread_mutex_t lock;
 	time_t last_cleaned;
+	/* counts changes made through this mount */
 	uint64_t write_ctr;
+	/* write_ctr at the last write() */
+	uint64_t last_write;
+	/* write_ctr at the last change to a path, hashed by path */
+	uint64_t changed[CHANGE_SLOTS];
 };
 
 static struct cache cache;
@@ -112,9 +118,29 @@ static struct node *cache_lookup(const char *path)
 	return (struct node *) g_hash_table_lookup(cache.table, path);
 }
 
+static uint64_t *cache_changed_slot(const char *path)
+{
+	return &cache.changed[g_str_hash(path) % CHANGE_SLOTS];
+}
+
+/*
+ * Drop what is cached for a path that was changed, and remember when.  Replies
+ * to requests sent before that may be old and must not be cached, see
+ * cache_is_current().
+ */
 static void cache_purge(const char *path)
 {
 	g_hash_table_remove(cache.table, path);
+	*cache_changed_slot(path) = ++cache.write_ctr;
+}
+
+/*
+ * Can the reply to a request be cached, if write_ctr was wrctr before it was
+ * sent?  Paths that share a slot only make this say no more often.
+ */
+static int cache_is_current(const char *path, uint64_t wrctr)
+{
+	return *cache_changed_slot(path) <= wrctr;
 }
 
 static void cache_purge_parent(const char *path)
@@ -122,7 +148,7 @@ static void cache_purge_parent(const char *path)
 	const char *s = strrchr(path, '/');
 	if (s) {
 		if (s == path)
-			g_hash_table_remove(cache.table, "/");
+			cache_purge("/");
 		else {
 			char *parent = g_strndup(path, s - path);
 			cache_purge(parent);
@@ -142,7 +168,7 @@ static void cache_invalidate_write(const char *path)
 {
 	pthread_mutex_lock(&cache.lock);
 	cache_purge(path);
-	cache.write_ctr++;
+	cache.last_write = cache.write_ctr;
 	pthread_mutex_unlock(&cache.lock);
 }
 
@@ -163,6 +189,11 @@ static int cache_del_children(const char *key, void *val_, const char *path)
 		return FALSE;
 }
 
+/*
+ * Entries below a renamed directory are dropped without being marked as
+ * changed: libfuse's high-level API locks the path of every request, so it
+ * does not rename a directory while one below it is in progress.
+ */
 static void cache_do_rename(const char *from, const char *to)
 {
 	pthread_mutex_lock(&cache.lock);
@@ -186,12 +217,16 @@ static struct node *cache_get(const char *path)
 	return node;
 }
 
-void cache_add_attr(const char *path, const struct stat *stbuf, uint64_t wrctr)
+static void cache_store_attr(const char *path, const struct stat *stbuf,
+			     uint64_t wrctr)
 {
 	struct node *node;
 
-	pthread_mutex_lock(&cache.lock);
-	if (wrctr == cache.write_ctr) {
+	/*
+	 * Writes count for all paths, as they always did: they may have gone to
+	 * another name of this file.
+	 */
+	if (cache.last_write <= wrctr && cache_is_current(path, wrctr)) {
 		node = cache_get(path);
 		node->stat = *stbuf;
 		node->stat_valid = time(NULL) + cache.stat_timeout_secs;
@@ -199,14 +234,39 @@ void cache_add_attr(const char *path, const struct stat *stbuf, uint64_t wrctr)
 			node->valid = node->stat_valid;
 		cache_clean();
 	}
+}
+
+void cache_add_attr(const char *path, const struct stat *stbuf, uint64_t wrctr)
+{
+	pthread_mutex_lock(&cache.lock);
+	cache_store_attr(path, stbuf, wrctr);
 	pthread_mutex_unlock(&cache.lock);
 }
 
-static void cache_add_dir(const char *path, GPtrArray *dir)
+/*
+ * Like cache_invalidate(), but keeps the attributes from after the change if
+ * cache_add_attr() would.
+ */
+void cache_replace_attr(const char *path, const struct stat *stbuf,
+			uint64_t wrctr)
+{
+	pthread_mutex_lock(&cache.lock);
+	g_hash_table_remove(cache.table, path);
+	cache_store_attr(path, stbuf, wrctr);
+	*cache_changed_slot(path) = ++cache.write_ctr;
+	pthread_mutex_unlock(&cache.lock);
+}
+
+static void cache_add_dir(const char *path, GPtrArray *dir, uint64_t wrctr)
 {
 	struct node *node;
 
 	pthread_mutex_lock(&cache.lock);
+	if (!cache_is_current(path, wrctr)) {
+		pthread_mutex_unlock(&cache.lock);
+		g_ptr_array_free(dir, TRUE);
+		return;
+	}
 	node = cache_get(path);
 	if (node->dir != NULL) {
 		g_ptr_array_free(node->dir, TRUE);
@@ -226,18 +286,21 @@ static size_t my_strnlen(const char *s, size_t maxsize)
 	return p - s;
 }
 
-static void cache_add_link(const char *path, const char *link, size_t size)
+static void cache_add_link(const char *path, const char *link, size_t size,
+			   uint64_t wrctr)
 {
 	struct node *node;
 
 	pthread_mutex_lock(&cache.lock);
-	node = cache_get(path);
-	g_free(node->link);
-	node->link = g_strndup(link, my_strnlen(link, size-1));
-	node->link_valid = time(NULL) + cache.link_timeout_secs;
-	if (node->link_valid > node->valid)
-		node->valid = node->link_valid;
-	cache_clean();
+	if (cache_is_current(path, wrctr)) {
+		node = cache_get(path);
+		g_free(node->link);
+		node->link = g_strndup(link, my_strnlen(link, size-1));
+		node->link_valid = time(NULL) + cache.link_timeout_secs;
+		if (node->link_valid > node->valid)
+			node->valid = node->link_valid;
+		cache_clean();
+	}
 	pthread_mutex_unlock(&cache.lock);
 }
 
@@ -297,6 +360,7 @@ static int cache_getattr(const char *path, struct stat *stbuf,
 static int cache_readlink(const char *path, char *buf, size_t size)
 {
 	struct node *node;
+	uint64_t wrctr;
 	int err;
 
 	pthread_mutex_lock(&cache.lock);
@@ -310,10 +374,11 @@ static int cache_readlink(const char *path, char *buf, size_t size)
 			return 0;
 		}
 	}
+	wrctr = cache.write_ctr;
 	pthread_mutex_unlock(&cache.lock);
 	err = cache.next_oper->readlink(path, buf, size);
 	if (!err)
-		cache_add_link(path, buf, size);
+		cache_add_link(path, buf, size, wrctr);
 
 	return err;
 }
@@ -415,6 +480,7 @@ static int cache_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
 			return 0;
 		}
 	}
+	ch.wrctr = cache.write_ctr;
 	pthread_mutex_unlock(&cache.lock);
 
 	cfi = (struct file_handle*) fi->fh;
@@ -435,13 +501,12 @@ static int cache_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
 	ch.filler = filler;
 	ch.dir = g_ptr_array_new();
 	g_ptr_array_set_free_func(ch.dir, free_cache_dirent);
-	ch.wrctr = cache_get_write_ctr();
 	/* Always request a fresh, complete enumeration to (re)fill the cache */
 	err = cache.next_oper->readdir(path, &ch, cache_dirfill, 0, fi, flags);
 	g_ptr_array_add(ch.dir, NULL);
 	dir = ch.dir;
 	if (!err) {
-		cache_add_dir(path, dir);
+		cache_add_dir(path, dir, ch.wrctr);
 	} else {
 		g_ptr_array_free(dir, TRUE);
 	}
