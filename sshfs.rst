@@ -83,6 +83,9 @@ Options
 -1
    equivalent to '-o ssh_protocol=1'
 
+-o ro
+   mount read-only. See `Restricting a program that uses a mount`_.
+
 -o reconnect
    automatically reconnect to server if connection is
    interrupted. Attempts to access files that were opened before the
@@ -324,6 +327,33 @@ reconnect``, one can ensure that the connection is re-established as soon as
 possible afterwards. As before, this will naturally lead to loss of data that
 was in the process of being read or written at the time when the connection was
 interrupted.
+
+
+Restricting a program that uses a mount
+=======================================
+
+``-o ro`` makes the mount read-only. This protects against mistakes, but neither this
+option nor *dir* in ``host:dir`` stops a program that can use your SSH key: it can open
+another connection without them.
+
+To restrict a program, for example an AI agent, create a separate SSH key for it and set
+the limit on the server. With this line in ``~/.ssh/authorized_keys`` on an OpenSSH server,
+the key can read everything that the remote user can read, but change nothing::
+
+   restrict,command="internal-sftp -R" ssh-ed25519 AAAA...
+
+Mount with all of these options, otherwise ssh may silently use another key or fall back to
+a password. They also skip your ssh configuration, including host aliases. Check that
+writing fails::
+
+   sshfs -F /dev/null -o IdentityFile=KEY,IdentitiesOnly=yes \
+         -o PreferredAuthentications=publickey user@host:dir mountpoint
+
+Keep ``~/.ssh`` and your ssh-agent out of the program's reach. Do not just remove ``-R`` to
+allow changes: the program could then edit ``authorized_keys`` and lift the limit. To allow
+changes or to hide files, use a separate user on the server with *ChrootDirectory* and
+*ForceCommand internal-sftp* (see `sshd_config(5)`). *ForceCommand* overrides the line above,
+so add ``-R`` there too if the program should only read.
 
 
 Mounting from /etc/fstab
