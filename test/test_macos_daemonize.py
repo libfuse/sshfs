@@ -22,7 +22,7 @@ SSHFS = pjoin(basename, "sshfs")
 SHIM_SRC = pjoin(os.path.dirname(os.path.abspath(__file__)), "daemonize_shim.c")
 
 # Just enough of an SFTP server for sshfs to connect: version reply to INIT,
-# a directory for the LSTAT of the remote root, "unsupported" for the rest.
+# a directory for LSTAT or STAT of the remote root, "unsupported" for the rest.
 FAKE_SSH = """#!/usr/bin/env python3
 import struct, sys
 
@@ -44,7 +44,7 @@ while True:
     pkt = read(size)
     if pkt[0] == 1:    # INIT
         send(2, struct.pack(">I", 3))
-    elif pkt[0] == 7:  # LSTAT
+    elif pkt[0] in (7, 17):  # LSTAT, STAT
         send(105, pkt[1:5] + struct.pack(">II", 4, 0o40755))
     else:
         send(101, pkt[1:5] + struct.pack(">I", 8) + struct.pack(">II", 0, 0))
