@@ -45,14 +45,32 @@ endif
 configure_file(output: 'config.h',
                configuration : cfg)
 
-sshfs_deps = [ dependency('fuse3', version: '>= 3.1.0'),
+fuse3 = dependency('fuse3', version: '>= 3.1.0')
+sshfs_deps = [ fuse3,
                dependency('glib-2.0'),
                dependency('gthread-2.0') ]
+
+# Needs libfuse 3.12. The header of macFUSE 5.4 has it, but doesn't declare
+# fuse_loop_mt() for this version.
+code = '''
+#define FUSE_USE_VERSION 312
+#include <fuse.h>
+int main(void) {
+    struct fuse_loop_config *config = fuse_loop_cfg_create();
+    fuse_loop_cfg_set_max_threads(config, 16);
+    return fuse_loop_mt(NULL, config);
+}
+'''
+fuse_use_version = '31'
+if cc.links(code, name: 'fuse_loop_cfg_set_max_threads() works', dependencies: fuse3,
+            args: ['-D_FILE_OFFSET_BITS=64', '-Werror=implicit-function-declaration'])
+  fuse_use_version = '312'
+endif
 
 executable('sshfs', sshfs_sources,
            include_directories: include_dirs,
            dependencies: sshfs_deps,
-           c_args: ['-DFUSE_USE_VERSION=31'],
+           c_args: ['-DFUSE_USE_VERSION=' + fuse_use_version],
            install: true,
            install_dir: get_option('bindir'))
 

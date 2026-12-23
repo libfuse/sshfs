@@ -242,6 +242,15 @@ Options
       for example if the file size is not known in advance (before reading it).
       e.g. /proc filesystem
 
+-o max_threads=N
+   maximum number of worker threads, which is how many file system requests
+   sshfs handles at the same time (1 to 64, default: 16). More threads help
+   when many requests are made at the same time over a link with some latency.
+   Threads that have handled writes keep a buffer of up to 1 MiB each until the
+   file system is unmounted. Has no effect with *-s*, with macFUSE, or if sshfs
+   was built with libfuse older than 3.12, which does not limit the number of
+   threads.
+
 -o max_conns=N
    sets the maximum number of simultaneous SSH connections
    to use. Each connection is established with a separate SSH process.
