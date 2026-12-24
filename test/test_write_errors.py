@@ -243,3 +243,92 @@ def test_close_does_not_wait_for_later_writes(tmpdir):
         assert closer.done()
         set_mode("ok")
         os.close(fd)
+
+
+def nobody(fd):
+    pass
+
+
+def run_child(fd):
+    # the child's copy is closed when it exits
+    subprocess.check_call(["true"], pass_fds=[fd])
+
+
+def run_child_cloexec(fd):
+    # the child's copy is closed by exec()
+    subprocess.check_call(["true"])
+
+
+@pytest.mark.parametrize("opts", [[], ["max_conns=4"]], ids=["default", "max_conns"])
+@pytest.mark.parametrize(
+    "report", [os.fsync, pytest.param(close_copy, marks=reports_each_close)]
+)
+@pytest.mark.parametrize("other", [nobody, run_child, run_child_cloexec])
+def test_child_does_not_take_write_error(tmpdir, opts, report, other):
+    """The writer gets the error, once, although a child has closed its copy."""
+
+    with faulty_mount(tmpdir, opts) as (path, set_mode):
+        set_mode("fail")
+        fd = os.open(path, os.O_WRONLY)
+        os.write(fd, b"x" * 4096)
+        other(fd)
+        other(fd)
+        assert result(report, fd) == errno.EIO
+
+        set_mode("ok")
+        assert result(report, fd) == 0
+        os.write(fd, b"x" * 4096)
+        assert result(os.fsync, fd) == 0
+        assert result(os.close, fd) == 0
+
+
+def test_fsync_reports_write_error_of_other_thread(tmpdir):
+    """close() only knows the thread that wrote, fsync() does not need to."""
+
+    with ThreadPoolExecutor(1) as pool, faulty_mount(tmpdir) as (path, set_mode):
+        set_mode("fail")
+        fd = os.open(path, os.O_WRONLY)
+        os.write(fd, b"x" * 4096)
+        run_child(fd)
+        assert pool.submit(result, os.fsync, fd).result(20) == errno.EIO
+        assert result(os.close, fd) == 0
+
+
+def command_ok(fd, write):
+    """Like date (or true) > file: fails if closing its output does"""
+
+    code = "import os; %s; os.close(1)" % ("os.write(1, b'x')" if write else "pass")
+    cmdline = [sys.executable, "-c", code]
+    return subprocess.call(cmdline, stdout=fd, stderr=subprocess.DEVNULL) == 0
+
+
+@reports_each_close
+def test_shared_output_after_write_error(tmpdir):
+    """An old error must not fail all later commands of "(a; b; c) > file"."""
+
+    with faulty_mount(tmpdir) as (path, set_mode):
+        fd = os.open(path, os.O_WRONLY)
+        assert command_ok(fd, write=True)
+        set_mode("fail")
+        assert not command_ok(fd, write=True)
+        set_mode("ok")
+        assert command_ok(fd, write=True)
+        assert command_ok(fd, write=False)
+        os.close(fd)
+
+
+def test_shared_output_after_write_error_of_parent(tmpdir):
+    """The same if the shell wrote the data, which does not close the file."""
+
+    with faulty_mount(tmpdir) as (path, set_mode):
+        set_mode("fail")
+        fd = os.open(path, os.O_WRONLY)
+        os.write(fd, b"x")
+        # whoever closes first gets the error, here perhaps unnoticed in exec()
+        run_child_cloexec(fd)
+        # a command whose own write fails does not take the place of the shell
+        assert not command_ok(fd, write=True)
+        set_mode("ok")
+        assert command_ok(fd, write=True)
+        assert command_ok(fd, write=False)
+        assert result(os.close, fd) == errno.EIO
