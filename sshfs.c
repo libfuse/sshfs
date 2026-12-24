@@ -317,6 +317,7 @@ struct sshfs_file {
 	struct list_head write_reqs;
 	pthread_cond_t write_finished;
 	int write_error;
+	unsigned write_failures;
 	struct read_chunk *readahead;
 	off_t next_pos;
 	int is_seq;
@@ -3137,8 +3138,9 @@ static int sshfs_flush(const char *path, struct fuse_file_info *fi)
 {
 	int err;
 	struct sshfs_file *sf = get_sshfs_file(fi);
-	struct list_head write_reqs;
-	struct list_head *curr_list;
+	struct request *req;
+	uint32_t last_id;
+	unsigned failures;
 
 	if (!sshfs_file_is_conn(sf))
 		return -EIO;
@@ -3148,16 +3150,28 @@ static int sshfs_flush(const char *path, struct fuse_file_info *fi)
 
 	(void) path;
 	pthread_mutex_lock(&sshfs.lock);
+	failures = sf->write_failures;
 	if (!list_empty(&sf->write_reqs)) {
-		curr_list = sf->write_reqs.prev;
-		list_del(&sf->write_reqs);
-		list_init(&sf->write_reqs);
-		list_add(&write_reqs, curr_list);
-		while (!list_empty(&write_reqs))
+		/*
+		 * Several processes can close or fsync the same open file at
+		 * once, and all of them must wait. The newest write is first
+		 * in the list; ignore those added while waiting.
+		 */
+		req = list_entry(sf->write_reqs.next, struct request, list);
+		last_id = req->id;
+		while (!list_empty(&sf->write_reqs)) {
+			req = list_entry(sf->write_reqs.prev, struct request,
+					 list);
+			if ((int32_t) (req->id - last_id) > 0)
+				break;
 			pthread_cond_wait(&sf->write_finished, &sshfs.lock);
+		}
 	}
 	err = sf->write_error;
 	sf->write_error = 0;
+	/* another caller that waited may have taken the error */
+	if (!err && sf->write_failures != failures)
+		err = -EIO;
 	pthread_mutex_unlock(&sshfs.lock);
 	return err;
 }
@@ -3468,18 +3482,23 @@ static void sshfs_write_begin(struct request *req)
 
 static void sshfs_write_end(struct request *req)
 {
+	int err = 0;
 	uint32_t serr;
 	struct sshfs_file *sf = (struct sshfs_file *) req->data;
 
 	if (req->error)
-		sf->write_error = req->error;
+		err = req->error;
 	else if (req->replied) {
 		if (req->reply_type != SSH_FXP_STATUS) {
 			fprintf(stderr, "protocol error\n");
 		} else if (buf_get_uint32(&req->reply, &serr) != -1 &&
 			serr != SSH_FX_OK) {
-			sf->write_error = -EIO;
+			err = -EIO;
 		}
+	}
+	if (err) {
+		sf->write_error = err;
+		sf->write_failures++;
 	}
 	list_del(&req->list);
 	if (sf->ce)

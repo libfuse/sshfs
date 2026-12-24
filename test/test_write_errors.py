@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""fsync() and close() must wait for the writes and report failed ones, also
+when another copy of the descriptor is closed at the same time.
+
+These use a minimal SFTP server that injects the faults, so they need FUSE but
+no SSH server.
+"""
+
+if __name__ == "__main__":
+    import pytest
+    import sys
+
+    sys.exit(pytest.main([__file__] + sys.argv[1:]))
+
+import errno
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
+from os.path import join as pjoin
+
+import pytest
+
+from util import (
+    base_cmdline,
+    basename,
+    cleanup,
+    fuse_test_marker,
+    umount,
+    wait_for_mount,
+)
+
+pytestmark = fuse_test_marker()
+
+# Serves a single file, "file", and discards the data. The file named by
+# SFTP_MODE says how to answer a WRITE, and may change at any time:
+#   ok    success
+#   fail  failure
+#   hold  not until the mode changes
+#   lag   success, but only once the next WRITE has arrived
+SFTP_SERVER = r'''#!/usr/bin/env python3
+import os, select, struct
+
+INIT, OPEN, CLOSE, WRITE, LSTAT, FSTAT, SETSTAT, FSETSTAT, STAT = (
+    1, 3, 4, 6, 7, 8, 9, 10, 17
+)
+VERSION, STATUS, HANDLE, ATTRS = 2, 101, 102, 105
+OK, NO_SUCH_FILE, FAILURE, UNSUPPORTED = 0, 2, 4, 8
+
+size = 0
+held = []  # ids of the unanswered WRITEs
+
+
+def recv(n):
+    data = b""
+    while len(data) < n:
+        chunk = os.read(0, n - len(data))
+        if not chunk:
+            os._exit(0)
+        data += chunk
+    return data
+
+
+def send(kind, payload):
+    data = struct.pack(">IB", len(payload) + 1, kind) + payload
+    try:
+        while data:
+            data = data[os.write(1, data) :]
+    except OSError:
+        os._exit(0)
+
+
+def string(data):
+    return struct.pack(">I", len(data)) + data
+
+
+def get_string(buf):
+    n = struct.unpack_from(">I", buf)[0]
+    return buf[4 : 4 + n], buf[4 + n :]
+
+
+def status(code):
+    return STATUS, struct.pack(">I", code) + string(b"") + string(b"")
+
+
+def attrs(path):
+    name = path.strip(b"/")
+    if name in (b"", b"."):
+        mode = 0o040755
+    elif name == b"file":
+        mode = 0o100644
+    else:
+        return status(NO_SUCH_FILE)
+    # flags: size | uidgid | permissions | acmodtime
+    ids = (os.getuid(), os.getgid())
+    return ATTRS, struct.pack(">IQIIIII", 0xF, size, *ids, mode, 0, 0)
+
+
+def answer_writes():
+    with open(os.environ["SFTP_MODE"]) as fh:
+        mode = fh.read()
+    keep = {"hold": len(held), "lag": 1}.get(mode, 0)
+    while len(held) > keep:
+        kind, payload = status(FAILURE if mode == "fail" else OK)
+        send(kind, held.pop(0) + payload)
+
+
+while True:
+    while not select.select([0], [], [], 0.01)[0]:
+        answer_writes()
+    packet = recv(struct.unpack(">I", recv(4))[0])
+    kind, body = packet[0], packet[1:]
+    if kind == INIT:
+        send(VERSION, struct.pack(">I", 3))
+        continue
+    req_id, body = body[:4], body[4:]
+    if kind == WRITE:
+        offset, length = struct.unpack_from(">QI", get_string(body)[1])
+        size = max(size, offset + length)
+        held.append(req_id)
+        answer_writes()
+        continue
+    if kind in (LSTAT, STAT):
+        reply = attrs(get_string(body)[0])
+    elif kind == FSTAT:
+        reply = attrs(b"file")
+    elif kind == OPEN:
+        reply = HANDLE, string(b"h")
+    elif kind in (CLOSE, SETSTAT, FSETSTAT):
+        reply = status(OK)
+    else:
+        reply = status(UNSUPPORTED)
+    send(reply[0], req_id + reply[1])
+'''
+
+
+@contextmanager
+def faulty_mount(tmpdir, opts=()):
+    """Mount the server above; yields (path of the file, function to set the mode)"""
+
+    mode = tmpdir.join("mode")
+
+    def set_mode(value):
+        # the server must not see a half-written file
+        tmpdir.join("mode.new").write(value)
+        os.rename(str(tmpdir.join("mode.new")), str(mode))
+
+    set_mode("ok")
+    helper = tmpdir.join("faulty_sftp.py")
+    helper.write(SFTP_SERVER)
+    helper.chmod(0o755)
+    mnt_dir = str(tmpdir.mkdir("mnt"))
+
+    env = dict(
+        os.environ,
+        PATH=str(tmpdir) + os.pathsep + os.environ["PATH"],
+        G_DEBUG="fatal-warnings",
+        SFTP_MODE=str(mode),
+    )
+    cmdline = base_cmdline + [
+        pjoin(basename, "sshfs"),
+        "-f",
+        "dummy:/",
+        mnt_dir,
+        # a bare command name: sshfs splits ssh_command at spaces
+        "-o",
+        "ssh_command=faulty_sftp.py",
+    ]
+    for opt in opts:
+        cmdline += ["-o", opt]
+
+    mount_process = subprocess.Popen(cmdline, env=env)
+    try:
+        wait_for_mount(mount_process, mnt_dir)
+        yield pjoin(mnt_dir, "file"), set_mode
+    except BaseException:
+        # a process may still wait for a reply, and could not be killed
+        mount_process.kill()
+        cleanup(mount_process, mnt_dir)
+        raise
+    else:
+        umount(mount_process, mnt_dir)
+
+
+def result(func, *args):
+    """errno of a call, 0 if it succeeded"""
+
+    try:
+        func(*args)
+    except OSError as exc:
+        return exc.errno
+    return 0
+
+
+def close_copy(fd):
+    os.close(os.dup(fd))
+
+
+# With other copies still open, FreeBSD does not tell sshfs about a close
+reports_each_close = pytest.mark.skipif(
+    sys.platform.startswith("freebsd"), reason="FLUSH is only sent at the last close"
+)
+
+
+@reports_each_close
+@pytest.mark.parametrize("last", [os.fsync, close_copy])
+def test_all_wait_for_writes(tmpdir, last):
+    """Nobody may return success while the outcome of a write is unknown."""
+
+    # the threads can only end, if stuck, once faulty_mount() has killed sshfs
+    with ThreadPoolExecutor(3) as pool, faulty_mount(tmpdir) as (path, set_mode):
+        set_mode("hold")
+        fd = os.open(path, os.O_WRONLY)
+        os.write(fd, b"x" * 4096)
+        os.write(fd, b"x" * 4096)
+        calls = [pool.submit(result, close_copy, fd) for _ in range(2)]
+        early = wait(calls, 0.5, FIRST_COMPLETED).done
+        calls.append(pool.submit(result, last, fd))
+        early |= wait(calls, 0.5, FIRST_COMPLETED).done
+        # answers the first write only
+        set_mode("lag")
+        early |= wait(calls, 0.5, FIRST_COMPLETED).done
+        assert not early
+        set_mode("fail")
+        assert [call.result(20) for call in calls] == [errno.EIO] * 3
+        result(os.close, fd)
+
+
+def test_close_does_not_wait_for_later_writes(tmpdir):
+    """close() must return although another thread keeps on writing."""
+
+    with ThreadPoolExecutor(1) as pool, faulty_mount(tmpdir) as (path, set_mode):
+        # there is always an unanswered write
+        set_mode("lag")
+        fd = os.open(path, os.O_WRONLY)
+        os.write(fd, b"x")
+        closer = pool.submit(close_copy, fd)
+        deadline = time.monotonic() + 20
+        while not closer.done() and time.monotonic() < deadline:
+            os.write(fd, b"x")
+        assert closer.done()
+        set_mode("ok")
+        os.close(fd)
