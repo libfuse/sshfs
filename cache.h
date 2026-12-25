@@ -11,7 +11,8 @@
 
 struct fuse_operations *cache_wrap(struct fuse_operations *oper);
 int cache_parse_options(struct fuse_args *args);
-void cache_add_attr(const char *path, const struct stat *stbuf, uint64_t wrctr);
+int cache_update_attr(const char *path, const struct stat *stbuf,
+		      uint64_t wrctr);
 void cache_replace_attr(const char *path, const struct stat *stbuf,
 			uint64_t wrctr);
 void cache_invalidate(const char *path);
