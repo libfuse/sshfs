@@ -1539,6 +1539,67 @@ static void test_replace_attr_overlap(void)
 	CHECK(cache_lookup("/f") == NULL);
 }
 
+static void test_update_attr(void)
+{
+	struct stat st, now;
+	uint64_t w;
+
+	mk_file("/f", 5);
+	(void) fake_getattr("/f", &now, NULL);
+	/* never looked up */
+	CHECK(!cache_update_attr("/f", &now, cache_get_write_ctr()));
+	CHECK(!cache_update_attr("/f", &now, cache_get_write_ctr()));
+
+	w = cache_get_write_ctr();
+	st = now;
+	now.st_size = 6;
+	CHECK(cache_update_attr("/f", &now, w));
+	/* the next lookup gets the new size, also if an older reply arrives */
+	cache_add_attr("/f", &st, w);
+	CHECK(!probe("/f") && size_of("/f") == 6);
+	CHECK(!cache_update_attr("/f", &now, cache_get_write_ctr()));
+
+	now.st_mtime++;
+	CHECK(cache_update_attr("/f", &now, cache_get_write_ctr()));
+}
+
+/* the old attributes are not used any more if the new ones are refused */
+static void test_update_attr_refused(void)
+{
+	struct stat st;
+	uint64_t w;
+
+	mk_file("/f", 5);
+	w = cache_get_write_ctr();
+	cache_invalidate("/f");
+	REQUIRE(get_cached("/f", &st) == 0);
+	CHECK(!cache_update_attr("/f", &st, w));
+	CHECK(!probe("/f"));
+	st.st_size = 6;
+	CHECK(cache_update_attr("/f", &st, w));
+	/* the kernel asks again, so this is only for the first open */
+	CHECK(!cache_update_attr("/f", &st, w));
+	CHECK(probe("/f"));
+}
+
+/* after a failed open, the kernel still has what it had */
+static void test_update_attr_invalidated(void)
+{
+	struct stat now;
+
+	mk_file("/f", 5);
+	REQUIRE(size_of("/f") == 5);
+	cache_invalidate("/f");
+	(void) fake_getattr("/f", &now, NULL);
+	now.st_size = 6;
+	CHECK(cache_update_attr("/f", &now, cache_get_write_ctr()));
+
+	/* but a write through this mount does not count as a change */
+	REQUIRE(ops->write("/f", "x", 1, 0, NULL) == 1);
+	now.st_size = 7;
+	CHECK(!cache_update_attr("/f", &now, cache_get_write_ctr()));
+}
+
 static void test_shared_slot(void)
 {
 	char other[32];
@@ -1791,6 +1852,12 @@ static const struct tcase cases[] = {
 	  test_replace_attr_readdir, NULL },
 	{ "in flight: truncating open across another change",
 	  test_replace_attr_overlap, NULL },
+	{ "changed elsewhere: open notices that the kernel has old attributes",
+	  test_update_attr, NULL },
+	{ "changed elsewhere: also if the new ones cannot be cached",
+	  test_update_attr_refused, NULL },
+	{ "changed elsewhere: also after a failed open",
+	  test_update_attr_invalidated, NULL },
 	{ "in flight: a change elsewhere does not affect a listing",
 	  test_change_elsewhere_in_flight, NULL },
 	{ "in flight: a path sharing a slot only causes a refetch",

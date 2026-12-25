@@ -320,6 +320,8 @@ struct sshfs_file {
 	struct read_chunk *readahead;
 	off_t next_pos;
 	int is_seq;
+	/* the file changed since the kernel got its attributes */
+	int changed;
 	struct conn *conn;
 	struct conntab_entry *ce;
 	int connver;
@@ -374,6 +376,8 @@ struct sshfs {
 	char *base_path;
 	GHashTable *reqtab;
 	GHashTable *conntab;
+	/* threads whose last open returned ESTALE, with a hash of the path */
+	GHashTable *reopening;
 	pthread_mutex_t lock;
 	unsigned int randseed;
 	int max_conns;
@@ -3103,7 +3107,8 @@ static int sshfs_open_common(const char *path, mode_t mode,
 			if (fi->flags & O_TRUNC)
 				cache_replace_attr(path, &stbuf, wrctr);
 			else
-				cache_add_attr(path, &stbuf, wrctr);
+				sf->changed = cache_update_attr(path, &stbuf,
+								wrctr);
 		}
 		buf_finish(&sf->handle);
 		fi->fh = (unsigned long) sf;
@@ -3209,6 +3214,37 @@ static int sshfs_release(const char *path, struct fuse_file_info *fi)
 	}
 	g_free(sf);
 	return 0;
+}
+
+/*
+ * If a lookup was answered from the cache, the kernel has the old size of a
+ * changed file and cuts what it reads there.  Linux repeats the lookup and the
+ * open if open() returns ESTALE, but only once, and the file may have changed
+ * again by then.  So never return it to a thread twice in a row for one path.
+ */
+static int sshfs_open_from_kernel(const char *path, struct fuse_file_info *fi)
+{
+	int err = sshfs_open(path, fi);
+#ifdef __linux__
+	gpointer thread = GINT_TO_POINTER(fuse_get_context()->pid);
+	gpointer hash = GUINT_TO_POINTER(g_str_hash(path));
+	int stale;
+
+	pthread_mutex_lock(&sshfs.lock);
+	/* A thread in a PID namespace that is unknown here has no ID */
+	stale = !err && get_sshfs_file(fi)->changed && thread != NULL &&
+		g_hash_table_lookup(sshfs.reopening, thread) != hash;
+	if (stale)
+		g_hash_table_insert(sshfs.reopening, thread, hash);
+	else
+		g_hash_table_remove(sshfs.reopening, thread);
+	pthread_mutex_unlock(&sshfs.lock);
+	if (stale) {
+		sshfs_release(path, fi);
+		err = -ESTALE;
+	}
+#endif
+	return err;
 }
 
 static void sshfs_read_end(struct request *req)
@@ -3859,6 +3895,7 @@ static int processing_init(void)
 		fprintf(stderr, "failed to create hash table\n");
 		return -1;
 	}
+	sshfs.reopening = g_hash_table_new(NULL, NULL);
 	if (sshfs.max_conns > 1) {
 		sshfs.conntab = g_hash_table_new_full(g_str_hash, g_str_equal,
 						      g_free, NULL);
@@ -3889,7 +3926,7 @@ static struct fuse_operations sshfs_oper = {
 		.chown      = sshfs_chown,
 		.truncate   = sshfs_truncate,
 		.utimens    = sshfs_utimens,
-		.open       = sshfs_open,
+		.open       = sshfs_open_from_kernel,
 		.flush      = sshfs_flush,
 		.fsync      = sshfs_fsync,
 		.release    = sshfs_release,

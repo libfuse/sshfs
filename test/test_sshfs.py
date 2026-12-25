@@ -8,6 +8,7 @@ if __name__ == "__main__":
 
 import subprocess
 import ctypes
+import mmap
 import os
 import sys
 import time
@@ -958,6 +959,7 @@ def test_follow_symlinks(tmpdir, capfd):
 # Passes everything between sshfs and sftp-server, but holds back requests of a
 # type while a file "request<type>" exists in the hold directory, and replies
 # while "reply<type>" does.  A file with ".held" appended shows that there is one.
+# A file that a symlink "grow" there points to gets longer before every open.
 HOLDING_SERVER = """#!{python}
 import os, struct, subprocess, sys, time
 
@@ -967,6 +969,10 @@ def forward(src, dst, name):
         if len(head) < 4:
             break
         body = src.read(struct.unpack(">I", head)[0])
+        grow = os.path.join({hold_dir!r}, "grow")
+        if name + str(body[0]) == "request3" and os.path.exists(grow):
+            with open(grow, "a") as fh:
+                fh.write("more")
         hold = os.path.join({hold_dir!r}, name + str(body[0]))
         if os.path.exists(hold):
             open(hold + ".held", "w").close()
@@ -1008,7 +1014,7 @@ class Hold:
 
 
 @contextmanager
-def _holding_mount(tmpdir, capfd):
+def _holding_mount(tmpdir, capfd, options=()):
     """Mount through HOLDING_SERVER
 
     There are two connections, because one that is held blocks everything on it.
@@ -1035,7 +1041,7 @@ def _holding_mount(tmpdir, capfd):
     script.chmod(0o755)
 
     mount_process, mnt_dir, src_dir = _mount_sshfs(
-        tmpdir, ["max_conns=2", f"sftp_server={script}"]
+        tmpdir, ["max_conns=2", f"sftp_server={script}", *options]
     )
     try:
         yield mnt_dir, src_dir, hold_dir
@@ -1156,6 +1162,177 @@ def test_direct_io(tmpdir, capfd):
             assert fh.read() == data
 
         os.unlink(mnt_name)
+    except Exception:
+        cleanup(mount_process, mnt_dir)
+        raise
+    else:
+        umount(mount_process, mnt_dir)
+
+
+linux_only = pytest.mark.skipif(
+    sys.platform != "linux", reason="only Linux repeats an open that fails with ESTALE"
+)
+
+
+@linux_only
+@pytest.mark.parametrize("auto_cache", [False, True])
+def test_open_changed_file(tmpdir, capfd, auto_cache):
+    """open() must not leave the kernel with old attributes from the cache"""
+
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+    # The kernel must not ask again on its own
+    opts = ["attr_timeout=60", "entry_timeout=60", "dcache_timeout=60"]
+    if auto_cache:
+        opts.append("auto_cache")
+    mount_process, mnt_dir, src_dir = _mount_sshfs(tmpdir, opts)
+    try:
+        old, new = b"old\n" * 1000, b"new\n" * 3000
+        cases = (
+            (name_generator(), new, 2),
+            (name_generator(), new, 1),  # only the size changes
+            (name_generator(), new[: len(old)], 2),  # only the time changes
+            (name_generator(), b"new", 2),
+        )
+        linked, alias, mapped = (name_generator() for _ in range(3))
+        names = [case[0] for case in cases] + [linked, mapped]
+        for name in names:
+            with open(pjoin(src_dir, name), "wb") as fh:
+                fh.write(old)
+            os.utime(pjoin(src_dir, name), (1, 1))
+        os.link(pjoin(src_dir, linked), pjoin(src_dir, alias))
+        for name in names:
+            with open(pjoin(mnt_dir, name), "rb") as fh:
+                assert fh.read() == old
+            # Reading made the access time invalid, open() below would ask again
+            os.lstat(pjoin(mnt_dir, name))
+
+        for name, data, mtime in (*cases, (mapped, new, 2)):
+            with open(pjoin(src_dir, name), "wb") as fh:
+                fh.write(data)
+            os.utime(pjoin(src_dir, name), (mtime, mtime))
+        for name, data, _ in (*cases, (mapped, new, 2)):
+            with open(pjoin(mnt_dir, name), "r+b") as fh:
+                assert os.fstat(fh.fileno()).st_size == len(data)
+                if name == mapped:
+                    with mmap.mmap(fh.fileno(), 0) as mem:
+                        assert mem[:] == data
+                else:
+                    assert fh.read() == data
+
+        # The same thread and file again
+        os.lstat(pjoin(mnt_dir, mapped))
+        with open(pjoin(src_dir, mapped), "wb") as fh:
+            fh.write(new + b"more")
+        with open(pjoin(mnt_dir, mapped), "rb") as fh:
+            assert fh.read() == new + b"more"
+
+        # Not changed behind our back, but under another name
+        with open(pjoin(mnt_dir, alias), "ab") as fh:
+            fh.write(b"new")
+        with open(pjoin(mnt_dir, linked), "rb") as fh:
+            assert fh.read() == old + b"new"
+    except Exception:
+        cleanup(mount_process, mnt_dir)
+        raise
+    else:
+        umount(mount_process, mnt_dir)
+
+
+@linux_only
+def test_open_growing_file(tmpdir, capfd):
+    """ESTALE is only for the kernel, which repeats an open just once"""
+
+    with _holding_mount(tmpdir, capfd, ["attr_timeout=60"]) as (
+        mnt_dir,
+        src_dir,
+        hold_dir,
+    ):
+        name = name_generator()
+        with open(pjoin(src_dir, name), "w") as fh:
+            fh.write("some")
+        os.lstat(pjoin(mnt_dir, name))
+        os.symlink(pjoin(src_dir, name), hold_dir.join("grow"))
+        with open(pjoin(mnt_dir, name)) as fh:
+            assert fh.read().startswith("somemore")
+
+
+@linux_only
+def test_open_vanished_file(tmpdir, capfd):
+    """ESTALE again, if the kernel did not get to repeat the last open"""
+
+    # One connection, so that the repeated lookup waits behind the close
+    with _holding_mount(tmpdir, capfd, ["attr_timeout=60", "max_conns=1"]) as (
+        mnt_dir,
+        src_dir,
+        hold_dir,
+    ):
+        gone, changed, other = names = [name_generator() for _ in range(3)]
+        for name in names:
+            with open(pjoin(src_dir, name), "w") as fh:
+                fh.write("some")
+        for name in (gone, changed):
+            os.lstat(pjoin(mnt_dir, name))
+        for name in (gone, changed):
+            with open(pjoin(src_dir, name), "a") as fh:
+                fh.write("more")
+
+        def read():  # by the same thread
+            with pytest.raises(FileNotFoundError):
+                open(pjoin(mnt_dir, gone))
+            with open(pjoin(mnt_dir, changed)) as fh:
+                return fh.read()
+
+        with open(pjoin(mnt_dir, other), "w") as fh, ThreadPoolExecutor(1) as pool:
+            opening = Hold(hold_dir, "request3")  # SSH_FXP_OPEN
+            closing = Hold(hold_dir, "request4")  # SSH_FXP_CLOSE
+            reading = pool.submit(read)
+            opening.wait()
+            # Now the attributes from open() are not cached
+            fh.write("data")
+            fh.flush()
+            opening.release()
+            closing.wait()  # open() has failed with ESTALE
+            os.unlink(pjoin(src_dir, gone))
+            closing.release()
+            assert reading.result(timeout=30) == "somemore"
+
+
+def test_truncate_workaround_changed_file(tmpdir, capfd):
+    """sshfs opens the file itself here, and nobody repeats that"""
+
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+    mount_process, mnt_dir, src_dir = _mount_sshfs(tmpdir, ["workaround=truncate"])
+    try:
+        name = name_generator()
+        with open(pjoin(src_dir, name), "wb") as fh:
+            fh.write(b"old")
+        with open(pjoin(mnt_dir, name), "r+b") as mnt_fh:
+            with open(pjoin(src_dir, name), "wb") as fh:
+                fh.write(b"new contents")
+            mnt_fh.truncate(5)
+        with open(pjoin(src_dir, name), "rb") as fh:
+            assert fh.read() == b"new c"
+    except Exception:
+        cleanup(mount_process, mnt_dir)
+        raise
+    else:
+        umount(mount_process, mnt_dir)
+
+
+def test_create_removed_file(tmpdir, capfd):
+    """Creating a file must not be repeated, O_EXCL would fail then"""
+
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+    mount_process, mnt_dir, src_dir = _mount_sshfs(tmpdir, ["dcache_timeout=1"])
+    try:
+        name = name_generator()
+        with open(pjoin(src_dir, name), "wb") as fh:
+            fh.write(b"old")
+        assert os.lstat(pjoin(mnt_dir, name)).st_size == 3
+        os.unlink(pjoin(src_dir, name))
+        safe_sleep(2)  # timed out, but still in the cache
+        with open(pjoin(mnt_dir, name), "xb"):
+            pass
     except Exception:
         cleanup(mount_process, mnt_dir)
         raise

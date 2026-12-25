@@ -157,10 +157,18 @@ static void cache_purge_parent(const char *path)
 	}
 }
 
+/* Keeps the old attributes of a file for cache_update_attr() to compare with */
 void cache_invalidate(const char *path)
 {
+	struct node *node;
+
 	pthread_mutex_lock(&cache.lock);
-	cache_purge(path);
+	node = cache_lookup(path);
+	if (node != NULL && S_ISREG(node->stat.st_mode))
+		node->stat_valid = 0;
+	else
+		g_hash_table_remove(cache.table, path);
+	*cache_changed_slot(path) = ++cache.write_ctr;
 	pthread_mutex_unlock(&cache.lock);
 }
 
@@ -236,11 +244,39 @@ static void cache_store_attr(const char *path, const struct stat *stbuf,
 	}
 }
 
-void cache_add_attr(const char *path, const struct stat *stbuf, uint64_t wrctr)
+static void cache_add_attr(const char *path, const struct stat *stbuf,
+			   uint64_t wrctr)
 {
 	pthread_mutex_lock(&cache.lock);
 	cache_store_attr(path, stbuf, wrctr);
 	pthread_mutex_unlock(&cache.lock);
+}
+
+/*
+ * Store the attributes that open() got, which do not reach the kernel.  Returns
+ * whether they differ from the last known ones, which it usually has.
+ */
+int cache_update_attr(const char *path, const struct stat *stbuf,
+		      uint64_t wrctr)
+{
+	struct node *node;
+	int changed;
+
+	pthread_mutex_lock(&cache.lock);
+	node = cache_lookup(path);
+	changed = node != NULL && (node->stat.st_size != stbuf->st_size ||
+				   node->stat.st_mtime != stbuf->st_mtime);
+	if (changed) {
+		/* Don't use the old ones, even if these cannot be stored */
+		node->stat = *stbuf;
+		node->stat_valid = 0;
+	}
+	cache_store_attr(path, stbuf, wrctr);
+	/* The next lookup must not get an older reply */
+	if (changed)
+		*cache_changed_slot(path) = ++cache.write_ctr;
+	pthread_mutex_unlock(&cache.lock);
+	return changed;
 }
 
 /*
