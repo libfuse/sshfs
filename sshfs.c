@@ -324,6 +324,7 @@ struct sshfs_file {
 	struct conntab_entry *ce;
 	int connver;
 	int modifver;
+	off_t size;	/* when opened */
 };
 
 struct sshfs {
@@ -3106,6 +3107,7 @@ static int sshfs_open_common(const char *path, mode_t mode,
 				cache_add_attr(path, &stbuf, wrctr);
 		}
 		buf_finish(&sf->handle);
+		sf->size = stbuf.st_size;
 		fi->fh = (unsigned long) sf;
 	} else {
 		if (sshfs.dir_cache)
@@ -3224,6 +3226,9 @@ static void sshfs_read_end(struct request *req)
 			if (buf_get_uint32(&req->reply, &serr) != -1) {
 				if (serr == SSH_FX_EOF)
 					rreq->res = 0;
+				else if (serr == SSH_FX_FAILURE)
+					/* what OpenSSH sends for EIO */
+					rreq->res = -EIO;
 				else
 					rreq->res = -sftp_error_to_errno(serr);
 			}
@@ -3325,6 +3330,7 @@ static int wait_chunk(struct read_chunk *chunk, char *buf, size_t size)
 
 		if (rreq->res < 0) {
 			chunk->sio.error = rreq->res;
+			res = rreq->res;
 			break;
 		} if (rreq->res == 0) {
 			chunk->sio.error = MY_EOF;
@@ -3386,7 +3392,8 @@ static void submit_read(struct sshfs_file *sf, size_t size, off_t offset,
 static struct read_chunk *search_read_chunk(struct sshfs_file *sf, off_t offset)
 {
 	struct read_chunk *ch = sf->readahead;
-	if (ch && ch->offset == offset && ch->modifver == sshfs.modifver) {
+	if (ch && ch->offset == offset && ch->modifver == sshfs.modifver &&
+	    !ch->sio.error) {
 		ch->refs++;
 		return ch;
 	} else
@@ -3446,16 +3453,41 @@ static int sshfs_async_read(struct sshfs_file *sf, char *rbuf, size_t size,
 static int sshfs_read(const char *path, char *rbuf, size_t size, off_t offset,
                       struct fuse_file_info *fi)
 {
+	int res;
+	size_t done = 0;
 	struct sshfs_file *sf = get_sshfs_file(fi);
 	(void) path;
 
-	if (!sshfs_file_is_conn(sf))
-		return -EIO;
+	/*
+	 * The kernel takes a short read for the end of the file. But the server
+	 * may limit its replies, or have stopped at an unreadable block, so
+	 * request the rest. To save a round trip for each file, trust a first
+	 * reply that ends at the size from open(). With direct_io also trust
+	 * any if that size is 0: in /proc, a read for more can block.
+	 */
+	do {
+		if (!sshfs_file_is_conn(sf))
+			return -EIO;
 
-	if (sshfs.sync_read)
-		return sshfs_sync_read(sf, rbuf, size, offset);
-	else
-		return sshfs_async_read(sf, rbuf, size, offset);
+		if (sshfs.sync_read)
+			res = sshfs_sync_read(sf, rbuf + done, size - done,
+					      offset + done);
+		else
+			res = sshfs_async_read(sf, rbuf + done, size - done,
+					       offset + done);
+		if (res > 0)
+			done += res;
+	} while (res > 0 && done < size &&
+		 (done > res || offset + done != sf->size) &&
+		 (sf->size || !sshfs.direct_io));
+
+	/*
+	 * To write a part of a block, FreeBSD first reads the block, even with a
+	 * handle that is only open for writing, which servers refuse.
+	 */
+	if (res < 0 && (fi->flags & O_ACCMODE) != O_WRONLY)
+		return res;
+	return done;
 }
 
 static void sshfs_write_begin(struct request *req)
