@@ -975,6 +975,19 @@ def forward(src, dst, name):
                 if time.time() > deadline:
                     os._exit(1)
                 time.sleep(0.01)
+        # Two numbers in this file limit the size of each READ, and make the
+        # 4096 bytes at the second one unreadable.  It logs the offsets, too.
+        faults = os.path.join({hold_dir!r}, "read_faults")
+        if name + str(body[0]) == "request5" and os.path.exists(faults):
+            limit, bad = map(int, open(faults).read().split())
+            offset, size = struct.unpack(">QI", body[-12:])
+            with open(faults + ".log", "a") as fh:
+                fh.write(str(offset) + "\\n")
+            if bad <= offset < bad + 4096:  # a wrong handle, so that it fails
+                body = body[:9] + struct.pack(">i", -1) + body[13:]
+            elif offset < bad:
+                size = min(size, limit, bad - offset)
+                body = body[:-12] + struct.pack(">QI", offset, size)
         dst.write(head + body)
         dst.flush()
 
@@ -1008,7 +1021,7 @@ class Hold:
 
 
 @contextmanager
-def _holding_mount(tmpdir, capfd):
+def _holding_mount(tmpdir, capfd, options=()):
     """Mount through HOLDING_SERVER
 
     There are two connections, because one that is held blocks everything on it.
@@ -1035,7 +1048,7 @@ def _holding_mount(tmpdir, capfd):
     script.chmod(0o755)
 
     mount_process, mnt_dir, src_dir = _mount_sshfs(
-        tmpdir, ["max_conns=2", f"sftp_server={script}"]
+        tmpdir, ["max_conns=2", f"sftp_server={script}", *options]
     )
     try:
         yield mnt_dir, src_dir, hold_dir
@@ -1137,6 +1150,56 @@ def test_relisting_overtakes_queued_write(tmpdir, capfd):
                 writes.release()
             os.close(dir_fd)
             os.close(fd)
+
+
+@pytest.mark.parametrize("direct_io", [False, True])
+def test_failed_and_short_reads(tmpdir, capfd, direct_io):
+    """Neither may look like the end of the file"""
+
+    data = os.urandom(300012)
+    complete = [data[i : i + 65536] for i in range(0, len(data), 65536)] + [b""]
+    options = ["dir_cache=no"] + ["direct_io"] * direct_io
+    with _holding_mount(tmpdir, capfd, options) as (mnt_dir, src_dir, hold_dir):
+
+        def read_file(limit=1 << 20, bad=1 << 40, size_at_open=len(data)):
+            """Returns what each read() got, and the error"""
+            name = name_generator()
+            hold_dir.join("new").write(f"{limit} {bad}")
+            os.rename(hold_dir.join("new"), hold_dir.join("read_faults"))
+            with open(pjoin(src_dir, name), "wb", buffering=0) as src:
+                src.write(data[:size_at_open])
+                with open(pjoin(mnt_dir, name), "rb", buffering=0) as fh:
+                    src.write(data[size_at_open:])
+                    deadline = time.time() + 30
+                    while os.fstat(fh.fileno()).st_size != len(data):
+                        assert time.time() < deadline
+                        time.sleep(0.1)
+                    pieces = []
+                    try:
+                        while not pieces or pieces[-1]:
+                            pieces.append(fh.read(65536))
+                    except OSError as exc:
+                        return pieces, exc.errno
+                    return pieces, None
+
+        # At the end of an ordinary file, nothing more is requested
+        assert read_file() == (complete, None)
+        log = hold_dir.join("read_faults.log").read().split()
+        if not direct_io:
+            assert log and all(int(offset) < len(data) for offset in log)
+
+        for size_at_open in (len(data), 50000) if direct_io else (len(data), 50000, 0):
+            assert read_file(limit=5000, size_at_open=size_at_open) == (complete, None)
+            # at the start of a request, in its middle, at the start of a later part
+            for bad in (0, 69 * 4096, 72 * 4096):
+                pieces, err = read_file(bad=bad, size_at_open=size_at_open)
+                assert err == errno.EIO
+                assert data[:bad].startswith(b"".join(pieces))
+
+        if direct_io:
+            # Maybe a file in /proc, where another request could block
+            pieces, err = read_file(limit=5000, size_at_open=0)
+            assert pieces[0] == data[:5000]
 
 
 def test_direct_io(tmpdir, capfd):
