@@ -1188,18 +1188,36 @@ def test_failed_and_short_reads(tmpdir, capfd, direct_io):
         if not direct_io:
             assert log and all(int(offset) < len(data) for offset in log)
 
-        for size_at_open in (len(data), 50000) if direct_io else (len(data), 50000, 0):
-            assert read_file(limit=5000, size_at_open=size_at_open) == (complete, None)
-            # at the start of a request, in its middle, at the start of a later part
-            for bad in (0, 69 * 4096, 72 * 4096):
-                pieces, err = read_file(bad=bad, size_at_open=size_at_open)
-                assert err == errno.EIO
-                assert data[:bad].startswith(b"".join(pieces))
+        assert read_file(limit=5000) == (complete, None)
+        # at the start of a request, in its middle, at the start of a later part
+        for bad in (0, 69 * 4096, 72 * 4096):
+            pieces, err = read_file(bad=bad)
+            assert err == errno.EIO
+            assert data[:bad].startswith(b"".join(pieces))
 
         if direct_io:
             # Maybe a file in /proc, where another request could block
             pieces, err = read_file(limit=5000, size_at_open=0)
             assert pieces[0] == data[:5000]
+
+
+@pytest.mark.parametrize("direct_io", [False, True])
+def test_read_of_growing_file(tmpdir, capfd, direct_io):
+    """Past the size from open(), a short reply is not followed up"""
+
+    data = os.urandom(10000)
+    options = ["dir_cache=no"] + ["direct_io"] * direct_io
+    with _holding_mount(tmpdir, capfd, options) as (mnt_dir, src_dir, hold_dir):
+        name = name_generator()
+        with open(pjoin(src_dir, name), "wb", buffering=0) as src:
+            src.write(data[:100])
+            with open(pjoin(mnt_dir, name), "rb", buffering=0) as fh:
+                src.write(data[100:])
+                assert os.fstat(fh.fileno()).st_size == len(data)
+                # A short reply stands for "nothing more has been written yet"
+                hold_dir.join("read_faults").write(f"1000 {1 << 40}")
+                assert os.pread(fh.fileno(), 4096, 0) == data[:1000]
+                assert hold_dir.join("read_faults.log").read().split() == ["0"]
 
 
 def test_direct_io(tmpdir, capfd):

@@ -3461,9 +3461,9 @@ static int sshfs_read(const char *path, char *rbuf, size_t size, off_t offset,
 	/*
 	 * The kernel takes a short read for the end of the file. But the server
 	 * may limit its replies, or have stopped at an unreadable block, so
-	 * request the rest. To save a round trip for each file, trust a first
-	 * reply that ends at the size from open(). With direct_io also trust
-	 * any if that size is 0: in /proc, a read for more can block.
+	 * request the rest, up to the size from open(). Not past it: a read of
+	 * a file that is being appended to would wait until its buffer is full,
+	 * and in /proc (size 0) a read for more could block.
 	 */
 	do {
 		if (!sshfs_file_is_conn(sf))
@@ -3477,9 +3477,7 @@ static int sshfs_read(const char *path, char *rbuf, size_t size, off_t offset,
 					       offset + done);
 		if (res > 0)
 			done += res;
-	} while (res > 0 && done < size &&
-		 (done > res || offset + done != sf->size) &&
-		 (sf->size || !sshfs.direct_io));
+	} while (res > 0 && done < size && offset + (off_t) done < sf->size);
 
 	/*
 	 * To write a part of a block, FreeBSD first reads the block, even with a
