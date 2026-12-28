@@ -7,11 +7,20 @@ assignees: ''
 
 ---
 
-PLEASE READ BEFORE REPORTING AN ISSUE
+<!--
+Security problems: please report them privately, see
+https://github.com/libfuse/sshfs/blob/master/SECURITY.md
 
-SSHFS does not have any active, regular contributors or developers. The current maintainer continues to apply pull requests and tries to make regular releases, but unfortunately has no capacity to do any development beyond addressing high-impact issues. When reporting bugs, please understand that unless you are including a pull request or are reporting a critical issue, you will probably not get a response.
+Questions: please ask on the mailing list, see
+https://github.com/libfuse/sshfs#getting-help
 
-To prevent the issue tracker from being flooded with issues that no-one is intending to work on, and to give more visibility to critical issues that users should be aware of and that most urgently need attention, I will also close most bug reports once they've been inactive for a while.
+Remove private host names, user names and paths from what you post here.
+-->
 
-Please note that this isn't meant to imply that you haven't found a bug - you most likely have and I'm grateful that you took the time to report it. Unfortunately, SSHFS is a purely volunteer driven project,
-and at the moment there simply aren't any volunteers.
+**What happens, and what did you expect?**
+
+**Steps to reproduce**
+
+**Operating system and output of `sshfs -V`**
+
+**Full `sshfs` command, and its output with `-d` added**
