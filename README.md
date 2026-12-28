@@ -1,142 +1,204 @@
-
 # SSHFS
 
+[![build and test](https://github.com/libfuse/sshfs/actions/workflows/build-ubuntu.yml/badge.svg?branch=master)](https://github.com/libfuse/sshfs/actions/workflows/build-ubuntu.yml?query=branch%3Amaster)
+[![macos build](https://github.com/libfuse/sshfs/actions/workflows/build-macos.yml/badge.svg?branch=master)](https://github.com/libfuse/sshfs/actions/workflows/build-macos.yml?query=branch%3Amaster)
+[![Latest release](https://img.shields.io/github/v/release/libfuse/sshfs)](https://github.com/libfuse/sshfs/releases/latest)
+[![In repositories](https://repology.org/badge/tiny-repos/fusefs:sshfs.svg)](https://repology.org/project/fusefs:sshfs/versions)
 
-## About
-
-SSHFS allows you to mount a remote filesystem using SFTP. Most SSH
-servers support and enable this SFTP access by default, so SSHFS is
-very simple to use - there's nothing to do on the server-side.
-
-
-## Development Status
-
-
-SSHFS is shipped by all major Linux distributions and has been in
-production use across a wide range of systems for many years. However,
-at present SSHFS does not have any active, regular contributors, and
-there are a number of known issues (see the [bugtracker](https://github.com/libfuse/sshfs/issues)).  
-The current maintainer continues to apply pull requests and makes regular
-releases, but unfortunately has no capacity to do any development
-beyond addressing high-impact issues. When reporting bugs, please
-understand that unless you are including a pull request or are
-reporting a critical issue, you will probably not get a response.
-
-
-## How to use
-
-
-Once sshfs is installed (see next section) running it is very simple:
+SSHFS mounts a remote directory over SSH, so you can work with the files as if
+they were local. It uses SFTP, which most SSH servers enable by default, so
+there is usually nothing to set up on the server.
 
 ```
-sshfs [user@]hostname:[directory] mountpoint
+mkdir -p ~/mnt
+sshfs user@host:/remote/dir ~/mnt
 ```
 
-It is recommended to run SSHFS as regular user (not as root).  For
-this to work the mountpoint must be owned by the user.  If username is
-omitted SSHFS will use the local username. If the directory is
-omitted, SSHFS will mount the (remote) home directory.  If you need to
-enter a password sshfs will ask for it (actually it just runs ssh
-which asks for the password if needed).
-
-Also many ssh options can be specified (see the manual pages for
-*sftp(1)* and *ssh_config(5)*), including the remote port number
-(`-oport=PORT`)
-
-To unmount the filesystem:
-
-```
-fusermount -u mountpoint
-```
-
-On BSD and macOS, to unmount the filesystem:
-
-```
-umount mountpoint
-```
-
-### Bypassing SSH
-
-#### Using directport
-
-Using direct connections to sftp-server to bypass SSH for performance is also possible. To do this, start a network service using sftp-server (part of OpenSSH) on a server, then connect directly using `-o directport=PORT` option.
-
-On server (listen on port 1234 using socat):
-
-`socat tcp-listen:1234,reuseaddr,fork  exec:/usr/lib/openssh/sftp-server`
-
-On client:
-
-`sshfs -o directport=1234 127.0.0.1:/tmp /tmp/mnt`
-
-Note that this is insecure as connection will happen without encryption. Only use this on localhost or trusted networks. This option is sometimes used by other projects to mount folders inside VMs.
-
-IPv6 is also possible:
-
-`socat tcp6-listen:1234,reuseaddr,fork exec:/usr/lib/openssh/sftp-server`
-
-`sshfs -o directport=1234 [::1]:/tmp /tmp/mnt`
-
-#### Using vsock
-
-Similarly to above, Linux [vsock](https://man7.org/linux/man-pages/man7/vsock.7.html) can be used to connect directly to sockets within VMs using `-o vsock=CID:PORT`.
-
-```
-# on the host
-socat VSOCK-LISTEN:12345 EXEC:"/usr/lib/openssh/sftp-server",nofork
-# on the clientside
-sshfs -o vsock=2:12345 unused_host: ./tmp
-```
+SSHFS is maintained and has been in production use for many years.
 
 ## Installation
 
+| System | Command |
+| --- | --- |
+| Debian, Ubuntu | `apt install sshfs` |
+| Fedora, RHEL (with EPEL) | `dnf install fuse-sshfs` |
+| Arch Linux | `pacman -S sshfs` |
+| Alpine | `apk add sshfs` |
+| openSUSE | `zypper install sshfs` |
+| FreeBSD | `pkg install fusefs-sshfs` |
+| macOS | `brew install --cask sshfs-mac` |
 
-First, download the latest SSHFS release from
-https://github.com/libfuse/sshfs/releases. You also need [libfuse](http://github.com/libfuse/libfuse) 3.1.0 or newer (or a
-similar library that provides a libfuse3 compatible interface for your operating
-system). Finally, you need the [Glib](https://developer.gnome.org/glib/stable/) library with development headers (which should be
-available from your operating system's package manager).
+Run these as root or with `sudo`, except `brew`.
 
-To build and install, we recommend to use [Meson](http://mesonbuild.com/) (version 0.38 or
-newer) and [Ninja](https://ninja-build.org/).  After extracting the sshfs tarball, create a
-(temporary) build directory and run Meson:
+Packages can be older than the latest release, but some distributions add
+security fixes to older versions. Run `sshfs -V` to see your version, and see
+[Packaging status](#packaging-status) for other systems.
+
+On macOS, SSHFS needs [macFUSE](https://macfuse.github.io/), which Homebrew
+installs along with it. If you use the `.pkg` from the
+[releases page](https://github.com/libfuse/sshfs/releases) instead, install
+macFUSE first.
+
+For Windows, see [SSHFS-Win](https://github.com/winfsp/sshfs-win), a separate
+project. To compile SSHFS yourself, see
+[Building from source](#building-from-source).
+
+## Usage
+
+To mount a remote directory:
 
 ```
-$ mkdir build; cd build
-$ meson ..
+sshfs [user@]host:[directory] mountpoint [options]
 ```
 
-Normally, the default build options will work fine. If you
-nevertheless want to adjust them, you can do so with the *mesonconf*
-command:
+Run SSHFS as a regular user, not as root. The mountpoint must be an existing
+directory that you own. Without a directory, your remote home directory is
+mounted. Put numeric IPv6 addresses in square brackets and quote them, as in
+`'[2001:db8::1]:'`.
+
+SSHFS runs `ssh` to connect, so your keys, `~/.ssh/config` and host aliases work
+as usual, and `ssh` asks for a password if it needs one. Without a user name,
+`ssh` uses the one from your configuration, or else your local one.
+
+To unmount:
 
 ```
-$ mesonconf                  # list options
-$ mesonconf -D strip=true    # set an option
+fusermount3 -u mountpoint    # Linux
+umount mountpoint            # macOS, BSD
 ```
 
-To build, test and install SSHFS, you then use Ninja (running the
-tests requires the [py.test](http://www.pytest.org/) Python module):
+### Common options
+
+| Option | Effect |
+| --- | --- |
+| `-p PORT` | Connect to a different port |
+| `-o IdentityFile=FILE` | Try this SSH key |
+| `-o reconnect,ServerAliveInterval=15` | Notice a dropped connection and reconnect |
+| `-o ro` | Mount read-only |
+| `-o idmap=user` | Show the remote user's files as owned by you (default on macOS) |
+
+By default, only you can access the mount. `-o allow_other,default_permissions`
+lets other local users in and checks file permissions, but the server still sees
+every request as yours. On Linux, this needs `user_allow_other` in
+`/etc/fuse.conf`.
+
+Many `ssh_config(5)` options also work with `-o`. The manual page (`man sshfs`
+or [sshfs.rst](sshfs.rst)) describes all options, mounting from `/etc/fstab`,
+and [how to restrict a program that uses a mount](sshfs.rst#restricting-a-program-that-uses-a-mount).
+
+### Common problems
+
+**The mount hangs after a network problem or a long idle time.** Restore the
+connection if you can. Otherwise, stop the `sshfs` process of that mount to
+release programs that are stuck. This loses data that was still being written.
+Unmount the old mount if it is still there.
+
+Next time, mount with `-o reconnect,ServerAliveInterval=15`. Reconnecting needs a
+login without a password prompt, such as a key. Files that were open have to be
+opened again, and data that was being written can be lost.
+
+**Symbolic links fail with "Operation not permitted".** SSHFS 3.7.6 and newer,
+and some patched older packages, block absolute links and may block links that
+contain `..`, because a malicious server could use them to point programs at
+your local files. If you trust the server and everyone who can create links
+there, `-o no_contain_symlinks` allows all links.
+
+**The mount fails and the reason is unclear.** Check that `sftp user@host`
+works. Then run the same `sshfs` command with `-d`, which keeps it in the
+foreground and prints debugging output. `-o LogLevel=DEBUG` adds details from
+`ssh`.
+
+## Getting help
+
+Ask questions on the
+[fuse-sshfs mailing list](https://lists.sourceforge.net/lists/listinfo/fuse-sshfs)
+(<fuse-sshfs@lists.sourceforge.net>).
+
+Report bugs on the [issue tracker](https://github.com/libfuse/sshfs/issues).
+Include your operating system, the output of `sshfs -V`, the full `sshfs`
+command, and its output with `-d` added. Remove private host names, user names
+and paths first. Pull requests are welcome.
+
+Report security problems privately, as described in [SECURITY.md](SECURITY.md).
+
+## Building from source
+
+These steps are for Linux. You need:
+
+* a C compiler and `pkg-config`
+* [libfuse](https://github.com/libfuse/libfuse) 3.1.0 or newer and
+  [GLib](https://docs.gtk.org/glib/), with development headers
+* [Meson](https://mesonbuild.com/) 0.42 or newer and
+  [Ninja](https://ninja-build.org/)
+* `rst2man` from Docutils, for the manual page (optional)
+
+On Debian and Ubuntu:
 
 ```
-$ ninja
-$ python3 -m pytest test/    # optional, but recommended
-$ sudo ninja install
+sudo apt install gcc pkg-config fuse3 libfuse3-dev libglib2.0-dev meson ninja-build python3-docutils
 ```
 
-## Getting Help
+Download and extract the `.tar.xz` file from the
+[latest release](https://github.com/libfuse/sshfs/releases/latest), then run in
+its directory:
 
+```
+meson setup build
+ninja -C build
+(cd build && python3 -m pytest test/)    # optional
+sudo ninja -C build install
+```
 
-If you need help, please ask on the <fuse-sshfs@lists.sourceforge.net>
-mailing list (subscribe at
-https://lists.sourceforge.net/lists/listinfo/fuse-sshfs).
+The tests need [pytest](https://docs.pytest.org/) (`python3-pytest` on Debian and
+Ubuntu) and an SSH server on your machine that lets you run `ssh localhost`
+without a password. Tests that need FUSE are skipped if it is not available.
 
-Please report any bugs on the GitHub issue tracker at
-https://github.com/libfuse/sshfs/issues.
+## Bypassing SSH
 
-## Packaging Status
+SSHFS can also talk to `sftp-server` directly, for example to share folders with
+a virtual machine without the cost of encryption.
 
+**There is no encryption and no login.** Anyone who can connect gets the file
+access of the user running `sftp-server`, also outside `/remote/dir`. That can
+include other local users and, with vsock, other virtual machines on the host.
+Only use this if you trust all of them.
 
-<a href="https://repology.org/project/fusefs:sshfs/versions">
-    <img src="https://repology.org/badge/vertical-allrepos/fusefs:sshfs.svg" alt="Packaging status" >
-</a>
+These examples need `socat`. The path of `sftp-server` is the one from Debian
+and Ubuntu; on Fedora it is `/usr/libexec/openssh/sftp-server`. IPv6 and vsock
+need SSHFS 3.7.5 or newer.
+
+### Over TCP
+
+```
+# on the server; only accepts connections from the same machine
+socat tcp-listen:1234,bind=127.0.0.1,reuseaddr,fork exec:/usr/lib/openssh/sftp-server
+# on the client
+sshfs -o directport=1234 127.0.0.1:/remote/dir ~/mnt
+```
+
+With IPv6:
+
+```
+socat 'tcp6-listen:1234,bind=[::1],reuseaddr,fork' exec:/usr/lib/openssh/sftp-server
+sshfs -o directport=1234 '[::1]:/remote/dir' ~/mnt
+```
+
+### Over vsock
+
+On Linux, [vsock](https://man7.org/linux/man-pages/man7/vsock.7.html) connects a
+virtual machine and its host without a network. To mount a directory from the
+host inside the virtual machine:
+
+```
+# on the host
+socat VSOCK-LISTEN:12345,fork EXEC:/usr/lib/openssh/sftp-server
+# in the virtual machine (the host always has CID 2)
+sshfs -o vsock=2:12345 unused_host:/remote/dir ~/mnt
+```
+
+## Packaging status
+
+Red means that Repology considers the version outdated. It may still have the
+latest security fixes.
+
+[![Packaged versions](https://repology.org/badge/vertical-allrepos/fusefs:sshfs.svg?columns=4&exclude_unsupported=1&header=)](https://repology.org/project/fusefs:sshfs/versions)
