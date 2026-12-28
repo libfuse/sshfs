@@ -376,8 +376,9 @@ If you need help, please ask on the <fuse-sshfs@lists.sourceforge.net>
 mailing list (subscribe at
 https://lists.sourceforge.net/lists/listinfo/fuse-sshfs).
 
-Please report any bugs on the GitHub issue tracker at
-https://github.com/libfuse/libfuse/issues.
+Please report bugs on the GitHub issue tracker at
+https://github.com/libfuse/sshfs/issues, but security problems privately as
+described at https://github.com/libfuse/sshfs/security/policy.
 
 
 Authors
