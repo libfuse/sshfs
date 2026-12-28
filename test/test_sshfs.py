@@ -1183,11 +1183,11 @@ def test_failed_and_short_reads(tmpdir, capfd, direct_io):
                         return pieces, exc.errno
                     return pieces, None
 
-        # At the end of an ordinary file, nothing more is requested
         assert read_file() == (complete, None)
-        log = hold_dir.join("read_faults.log").read().split()
         if not direct_io:
-            assert log and all(int(offset) < len(data) for offset in log)
+            # No retry at EOF. Readahead may start beyond it.
+            log = hold_dir.join("read_faults.log").read().split()
+            assert log and str(len(data)) not in log
 
         assert read_file(limit=5000) == (complete, None)
         # at the start of a request, in its middle, at the start of a later part
@@ -1197,6 +1197,10 @@ def test_failed_and_short_reads(tmpdir, capfd, direct_io):
             assert data[:bad].startswith(b"".join(pieces))
 
         if direct_io:
+            # The server sends one byte, then fails. Report the error
+            # on the first read(), even if the caller never reads again.
+            assert read_file(bad=1) == ([], errno.EIO)
+
             # Maybe a file in /proc, where another request could block
             pieces, err = read_file(limit=5000, size_at_open=0)
             assert pieces[0] == data[:5000]
