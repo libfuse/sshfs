@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
-"""Startup tests: macFUSE 5.3.3+ needs no mount; other platforms require FUSE."""
+"""Startup tests. They need no FUSE: sshfs fails before it mounts."""
 
 import os
 import subprocess
-import sys
 from os.path import join as pjoin
 
-from util import base_cmdline, basename, fuse_test_marker, run_isolated
-
-# Linux mounts before connecting to SSH, so it needs FUSE. macFUSE 5.3.3+ does
-# not; conftest.py checks for it and runs these on macOS with TEST_WITH_MACFUSE=1.
-if sys.platform != "darwin":
-    pytestmark = fuse_test_marker()
+from util import base_cmdline, basename, run_isolated
 
 
 def test_bad_sftp_reply_len(tmpdir):

@@ -93,7 +93,8 @@ Options
 
 -o delay_connect
    Don't immediately connect to server, wait until mountpoint is first
-   accessed.
+   accessed. The mount appears at once; without this option it appears
+   only when the connection is up.
 
 -o sshfs_sync
    synchronous writes. This will slow things down, but may be useful

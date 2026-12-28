@@ -140,7 +140,7 @@ def require_macfuse_lazy_mount():
     """Skip unless TEST_WITH_MACFUSE=1, which only CI sets; then fail unless
     sshfs links against macFUSE 5.3.3 or later, which delays the mount until
     the session is first used (it exports fuse_darwin_mount_started). Older
-    macFUSE and FUSE-T mount in fuse_mount(), before sshfs connects."""
+    macFUSE and FUSE-T mount in fuse_mount(), before fuse_daemonize()."""
     if os.environ.get("TEST_WITH_MACFUSE") != "1":
         pytest.skip("set TEST_WITH_MACFUSE=1 to run the macFUSE tests")
     lib = libfuse3_path()

@@ -1227,8 +1227,10 @@ static int start_ssh(struct conn *conn)
 		chdir("/");
 		/*
 		 * Avoid processes hanging trying to stat() OLDPWD if it is in
-		 * the mount point. This can be removed if sshfs opens the
-		 * mount point after establishing the ssh connection.
+		 * the mount point. Only the first connection is made before
+		 * mounting.
+		 * FIXME: trim $PATH so it doesn't contain anything inside the
+		 * mountpoint, which would deadlock.
 		 */
 		unsetenv("OLDPWD");
 
@@ -1941,6 +1943,9 @@ static int connect_remote(struct conn *conn)
 		err = connect_vsock(conn, sshfs.vsock);
 	else
 		err = start_ssh(conn);
+	/* fusermount3 and later ssh processes must not keep it open */
+	if (!err && !sshfs.passive)
+		fcntl(conn->rfd, F_SETFD, FD_CLOEXEC);
 	if (!err)
 		err = sftp_init(conn);
 
@@ -4078,7 +4083,10 @@ static int sshfs_opt_proc(void *data, const char *arg, int key,
 				 * use for pre-mounting a generic fuse
 				 * mountpoint to later be completely
 				 * unprivileged with libfuse >= 3.3.0.
+				 * ssh, started before fuse_mount(), must not
+				 * inherit it.
 				 */
+				fcntl(fd, F_SETFD, FD_CLOEXEC);
 				sshfs.mountpoint = strdup(arg);
 			} else {
 				sshfs.mountpoint = realpath(arg, NULL);
@@ -4532,6 +4540,7 @@ int main(int argc, char *argv[])
 	const char *sftp_server;
 	struct fuse *fuse;
 	struct fuse_session *se;
+	int fd;
 	int i;
 
 #ifdef __APPLE__
@@ -4743,6 +4752,24 @@ int main(int argc, char *argv[])
 	if(fuse == NULL)
 		exit(1);
 	se = fuse_get_session(fuse);
+
+	/* As in fuse_mount(): the connection must not become fd 0, 1 or 2 */
+	do {
+		fd = open("/dev/null", O_RDWR);
+	} while (fd >= 0 && fd <= 2);
+	close(fd);
+
+	/*
+	 * Connect before mounting: every access to the mountpoint blocks until
+	 * sshfs serves it. There is nothing to unmount yet, so a signal may
+	 * simply kill sshfs; set the handlers afterwards.
+	 */
+	res = ssh_connect();
+	if (res == -1) {
+		fuse_destroy(fuse);
+		exit(1);
+	}
+
 	res = fuse_set_signal_handlers(se);
 	if (res != 0) {
 		fuse_destroy(fuse);
@@ -4764,17 +4791,6 @@ int main(int argc, char *argv[])
 	if (res == -1)
 		perror("WARNING: failed to set FD_CLOEXEC on fuse device");
 #endif
-
-	/*
-	 * FIXME: trim $PATH so it doesn't contain anything inside the
-	 * mountpoint, which would deadlock.
-	 */
-	res = ssh_connect();
-	if (res == -1) {
-		fuse_unmount(fuse);
-		fuse_destroy(fuse);
-		exit(1);
-	}
 
 	res = fuse_daemonize(sshfs.foreground);
 	if (res == -1) {

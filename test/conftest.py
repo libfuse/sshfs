@@ -8,7 +8,7 @@ from util import require_macfuse_lazy_mount
 
 # These need macFUSE 5.3.3+, whose mount is delayed so that nothing is mounted
 # on a runner. On macOS they are only collected with TEST_WITH_MACFUSE=1;
-# test_startup.py also runs elsewhere, against a FUSE mount.
+# test_startup.py also runs elsewhere.
 MACFUSE_TESTS = ("test_macos_daemonize.py", "test_startup.py")
 
 if sys.platform != "darwin":
