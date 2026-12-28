@@ -16,39 +16,10 @@ import subprocess
 
 import pytest
 from os.path import join as pjoin
-from util import basename, libfuse3_path, run_isolated
+from util import FAKE_SSH, basename, libfuse3_path, run_isolated
 
 SSHFS = pjoin(basename, "sshfs")
 SHIM_SRC = pjoin(os.path.dirname(os.path.abspath(__file__)), "daemonize_shim.c")
-
-# Just enough of an SFTP server for sshfs to connect: version reply to INIT,
-# a directory for LSTAT or STAT of the remote root, "unsupported" for the rest.
-FAKE_SSH = """#!/usr/bin/env python3
-import struct, sys
-
-def read(n):
-    data = b""
-    while len(data) < n:
-        chunk = sys.stdin.buffer.read(n - len(data))
-        if not chunk:
-            sys.exit(0)
-        data += chunk
-    return data
-
-def send(kind, payload):
-    sys.stdout.buffer.write(struct.pack(">IB", len(payload) + 1, kind) + payload)
-    sys.stdout.buffer.flush()
-
-while True:
-    (size,) = struct.unpack(">I", read(4))
-    pkt = read(size)
-    if pkt[0] == 1:    # INIT
-        send(2, struct.pack(">I", 3))
-    elif pkt[0] in (7, 17):  # LSTAT, STAT
-        send(105, pkt[1:5] + struct.pack(">II", 4, 0o40755))
-    else:
-        send(101, pkt[1:5] + struct.pack(">I", 8) + struct.pack(">II", 0, 0))
-"""
 
 EXIT_MEANING = {
     86: "the mount was started before fuse_daemonize()",
