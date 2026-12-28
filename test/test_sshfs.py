@@ -1128,7 +1128,10 @@ def test_listing_overtakes_queued_write(tmpdir, capfd):
 
 
 def test_relisting_overtakes_queued_write(tmpdir, capfd):
-    with _holding_mount(tmpdir, capfd) as (mnt_dir, src_dir, hold_dir):
+    # Let the first listing drain. Otherwise pending READDIRs can send
+    # the next listdir's stat to the connection blocked by the write.
+    options = ["sync_readdir"]
+    with _holding_mount(tmpdir, capfd, options) as (mnt_dir, src_dir, hold_dir):
         name = name_generator()
         with open(pjoin(src_dir, name), "wb") as fh:
             fh.write(b"x")
