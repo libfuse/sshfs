@@ -1224,6 +1224,42 @@ def _start_held_listing(mnt_dir, hold_dir):
     return hold, listing
 
 
+def test_listing_keeps_newer_sizes(tmpdir, capfd):
+    """A size from a listing must not replace one that was asked for later"""
+    options = ["sync_readdir", "dcache_stat_timeout=1", "entry_timeout=60"]
+    with _holding_mount(tmpdir, capfd, options) as (mnt, src, hold):
+        names = ["before", "after"]
+        for name in names:
+            Path(src, name).write_bytes(b"x")
+            assert Path(mnt, name).stat().st_size == 1
+
+        # The next synchronous READDIR proves the first batch was processed.
+        first, listing = _start_held_listing(mnt, hold)
+        more = Hold(hold, "request12")
+        first.release()
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                more.wait()
+                for name in names:
+                    Path(src, name).write_bytes(b"x" * 123)
+                safe_sleep(2.1)
+                assert Path(mnt, "before").stat().st_size == 123
+                # Let the second stat reply reach sshfs only after the listing.
+                attrs = Hold(hold, "reply105")
+                try:
+                    after = pool.submit(Path(mnt, "after").stat)
+                    attrs.wait()
+                    more.release()
+                    assert sorted(listing.result(timeout=30)) == sorted(names)
+                finally:
+                    attrs.release()
+                assert after.result(timeout=30).st_size == 123
+            finally:
+                more.release()
+        for name in names:
+            assert Path(mnt, name).stat().st_size == 123
+
+
 def test_changes_overtake_listing(tmpdir, capfd):
     with _holding_mount(tmpdir, capfd) as (mnt_dir, src_dir, hold_dir):
         names = [name_generator() for _ in range(3)]
