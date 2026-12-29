@@ -28,6 +28,7 @@
 #include <pthread.h>
 #include <netdb.h>
 #include <signal.h>
+#include <syslog.h>
 #include <sys/uio.h>
 #include <sys/types.h>
 #include <sys/time.h>
@@ -342,6 +343,7 @@ struct sshfs {
 	int createmode_workaround;
 	int transform_symlinks;
 	int contain_symlinks;
+	int fuse_modules;
 	int follow_symlinks;
 	int no_check_root;
 	int detect_uid;
@@ -485,6 +487,7 @@ enum {
 	KEY_PORT,
 	KEY_COMPRESS,
 	KEY_CONFIGFILE,
+	KEY_MODULES,
 };
 
 enum {
@@ -549,6 +552,7 @@ static struct fuse_opt sshfs_opts[] = {
 	FUSE_OPT_KEY("-p ",            KEY_PORT),
 	FUSE_OPT_KEY("-C",             KEY_COMPRESS),
 	FUSE_OPT_KEY("-F ",            KEY_CONFIGFILE),
+	FUSE_OPT_KEY("modules=",       KEY_MODULES),
 
 	/* For backwards compatibility */
 	SSHFS_OPT("cache=yes", dir_cache, 1),
@@ -2218,32 +2222,72 @@ static void strip_common(const char **sp, const char **tp)
 
 /*
  * Reject symlink targets that could escape the mount root: absolute
- * paths and any target containing a ".." component.  Returns 1 if
- * the target is safe to expose to the kernel, 0 otherwise.
+ * paths and any ".." that is not known to stay inside the mount.
+ * Returns 1 if the target is safe to expose to the kernel, 0 otherwise.
  */
-static int symlink_target_is_contained(const char *target)
+static int symlink_target_is_contained(const char *path, const char *target)
 {
 	const char *p = target;
+	/*
+	 * Number of ".." that can still be followed.  A FUSE module such as
+	 * subdir may add components to the path, so its depth can't be used.
+	 * The link can move up later, so the kernel must not cache the target
+	 * (FUSE_CAP_CACHE_SYMLINKS).
+	 */
+	int depth = sshfs.fuse_modules ? 0 : count_components(path) - 1;
 
 	if (*p == '/')
 		return 0;
 
 	while (*p) {
 		const char *comp = p;
+		size_t len;
 
 		while (*p && *p != '/')
 			p++;
-		/*
-		 * Reject any ".." rather than try to normalize: in an
-		 * adversarial filesystem the server controls intermediate
-		 * components, so lexical normalization cannot be trusted.
-		 */
-		if (p - comp == 2 && comp[0] == '.' && comp[1] == '.')
-			return 0;
+		len = p - comp;
+		if (len == 2 && comp[0] == '.' && comp[1] == '.') {
+			if (--depth < 0)
+				return 0;
+		} else if (len != 1 || comp[0] != '.') {
+			/*
+			 * Leading ".." walk up the real parents of the link,
+			 * but the server can make any other component a
+			 * symlink, so no ".." can be trusted after one.
+			 */
+			depth = 0;
+		}
 		while (*p == '/')
 			p++;
 	}
 	return 1;
+}
+
+/* Tell the user once why a symlink can't be read, EPERM alone doesn't. */
+static void report_blocked_symlink(const char *path)
+{
+	static gint reported;
+	char *full;
+	char *name;
+	char *msg;
+
+	if (!g_atomic_int_compare_and_exchange(&reported, 0, 1))
+		return;
+
+	/* The name comes from the server, so escape control characters */
+	full = g_strconcat(sshfs.mountpoint, path, NULL);
+	name = g_strescape(full, NULL);
+	msg = g_strdup_printf("blocked symlink %s, its target is absolute or "
+			      "could leave the mount; if you trust the server "
+			      "and everyone who can change its files, use "
+			      "-o no_contain_symlinks to allow it", name);
+	if (sshfs.foreground)
+		fprintf(stderr, "sshfs: %s\n", msg);
+	else
+		syslog(LOG_WARNING, "%s", msg);
+	g_free(msg);
+	g_free(name);
+	g_free(full);
 }
 
 static void transform_symlink(const char *path, char **linkp)
@@ -2314,7 +2358,8 @@ static int sshfs_readlink(const char *path, char *linkbuf, size_t size)
 				transform_symlink(path, &link);
 			linklen = strlen(link);
 			if (sshfs.contain_symlinks &&
-			    !symlink_target_is_contained(link)) {
+			    !symlink_target_is_contained(path, link)) {
+				report_blocked_symlink(path);
 				err = -EPERM;
 			/* Truncation can change a component such as "..x" to "..". */
 			} else if (linklen >= size) {
@@ -4006,7 +4051,8 @@ static void usage(const char *progname)
 "    -o passive             communicate over stdin and stdout bypassing network\n"
 "    -o disable_hardlink    link(2) will return with errno set to ENOSYS\n"
 "    -o transform_symlinks  transform absolute symlinks to relative\n"
-"    -o contain_symlinks    reject absolute symlinks and symlinks containing ..\n"
+"    -o contain_symlinks    reject absolute symlinks and symlinks that could\n"
+"                           leave the mount through ..\n"
 "                           (enabled by default; disable with no_contain_symlinks)\n"
 "    -o no_contain_symlinks allow all symlink targets including absolute and ..\n"
 "    -o follow_symlinks     follow symlinks on the server\n"
@@ -4139,6 +4185,11 @@ static int sshfs_opt_proc(void *data, const char *arg, int key,
 		ssh_add_arg(tmp);
 		g_free(tmp);
 		return 0;
+
+	case KEY_MODULES:
+		sshfs.fuse_modules = 1;
+		/* Pass through */
+		return 1;
 
 	default:
 		fprintf(stderr, "internal error\n");
@@ -4631,12 +4682,6 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "see `%s -h' for usage\n", argv[0]);
 		exit(1);
 	}
-
-	if (sshfs.transform_symlinks && sshfs.contain_symlinks)
-		fprintf(stderr, "warning: transform_symlinks with "
-			"contain_symlinks may reject transformed links "
-			"containing '..' - consider adding "
-			"-o no_contain_symlinks\n");
 
 	if (sshfs.idmap == IDMAP_USER)
 		sshfs.detect_uid = 1;

@@ -179,19 +179,39 @@ Options
    transform the link target to ``../blub`` on the client side.
 
 -o contain_symlinks
-   reject symlink targets that are absolute or contain ``..``
-   components.  When a blocked symlink is encountered, readlink
-   returns EPERM.  This is enabled by default to prevent a
-   malicious server from inducing local file reads or writes
-   through crafted symlink targets.  Note that this is stricter
-   than ``transform_symlinks``: the two options should not normally
-   be combined, since transformed results often contain ``..``
-   and would be rejected by containment.
+   reject symlink targets that are absolute or could leave the mount
+   through ``..``. When a blocked symlink is encountered, readlink
+   returns EPERM, and the first one is reported on stderr, or in the
+   system log when sshfs runs in the background. This is enabled by
+   default to prevent a malicious server from inducing local file
+   reads or writes through crafted symlink targets.
+
+   A relative target may start with ``..`` components as long as
+   they stay inside the mount.  ``..`` after any other component is
+   rejected, because the server could make that component a symlink,
+   and with ``-o modules=...`` every ``..`` is rejected.  Combine this
+   with ``transform_symlinks`` to also use absolute symlinks that
+   point into the mounted directory, which must then be given as an
+   absolute path.
+
+   This doesn't protect a subdirectory of the mount that is
+   bind-mounted elsewhere, for example into a container.  Mount that
+   directory with its own sshfs instead.  A symlink can also leave the
+   mount if a directory is moved locally while the symlink is being
+   followed.
 
 -o no_contain_symlinks
    disable symlink containment and allow all symlink targets
    through unchanged, including absolute paths and paths
    containing ``..``.  Only use this with fully trusted servers.
+
+   A backup tool that stores symlinks as symlinks has to read them,
+   but not to follow them.  For this,
+   ``-o no_contain_symlinks,nosymfollow`` returns all targets while
+   the kernel refuses to follow any symlink in the mount.  It needs
+   Linux 5.10 and libfuse 3.17 or later.  Older kernels may ignore
+   ``nosymfollow``, so check that it is listed for the mount in
+   ``/proc/self/mountinfo`` before each backup, and stop if it isn't.
 
 -o follow_symlinks
    follow symlinks on the server, i.e. present them as regular
