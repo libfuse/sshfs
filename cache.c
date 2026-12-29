@@ -33,7 +33,7 @@ struct cache {
 	GHashTable *table;
 	pthread_mutex_t lock;
 	time_t last_cleaned;
-	/* counts changes made through this mount */
+	/* counts changes made through this mount, and listings */
 	uint64_t write_ctr;
 	/* write_ctr at the last write() */
 	uint64_t last_write;
@@ -46,6 +46,8 @@ static struct cache cache;
 struct node {
 	struct stat stat;
 	time_t stat_valid;
+	/* write_ctr when stat was asked for */
+	uint64_t stat_ctr;
 	GPtrArray *dir;
 	time_t dir_valid;
 	char *link;
@@ -229,6 +231,7 @@ static void cache_store_attr(const char *path, const struct stat *stbuf,
 	if (cache.last_write <= wrctr && cache_is_current(path, wrctr)) {
 		node = cache_get(path);
 		node->stat = *stbuf;
+		node->stat_ctr = wrctr;
 		node->stat_valid = time(NULL) + cache.stat_timeout_secs;
 		if (node->stat_valid > node->valid)
 			node->valid = node->stat_valid;
@@ -430,10 +433,17 @@ static int cache_dirfill (void *buf, const char *name,
 		g_ptr_array_add(ch->dir, cdent);
 		if (stbuf->st_mode & S_IFMT) {
 			char *fullpath;
+			struct node *node;
 			const char *basepath = !ch->path[1] ? "" : ch->path;
 
 			fullpath = g_strdup_printf("%s/%s", basepath, name);
-			cache_add_attr(fullpath, stbuf, ch->wrctr);
+			/* The listing is complete by now, and somebody may have
+			   asked for newer attributes since it began. */
+			pthread_mutex_lock(&cache.lock);
+			node = cache_lookup(fullpath);
+			if (node == NULL || node->stat_ctr <= ch->wrctr)
+				cache_store_attr(fullpath, stbuf, ch->wrctr);
+			pthread_mutex_unlock(&cache.lock);
 			g_free(fullpath);
 		}
 	}
@@ -480,7 +490,8 @@ static int cache_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
 			return 0;
 		}
 	}
-	ch.wrctr = cache.write_ctr;
+	/* later requests get a higher number */
+	ch.wrctr = cache.write_ctr++;
 	pthread_mutex_unlock(&cache.lock);
 
 	cfi = (struct file_handle*) fi->fh;

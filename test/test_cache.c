@@ -1347,6 +1347,22 @@ static void test_write_guard_api(void)
 	CHECK(calls.getattr == 0);
 }
 
+static void test_stat_across_unrelated_listing(void)
+{
+	struct stat reply = { .st_mode = S_IFREG | 0644, .st_size = 123 };
+	uint64_t w;
+
+	mk_dir("/d");
+	mk_file("/f", 1);
+	w = cache_get_write_ctr();	/* a stat of /f is on its way */
+	REQUIRE(probe_dir("/d"));
+	REQUIRE(size_of("/f") == 1);	/* another stat got there first */
+
+	/* The first request reaches the server after /f has grown. */
+	cache_add_attr("/f", &reply, w);
+	CHECK(size_of("/f") == 123);
+}
+
 static void test_write_guard_readdir(void)
 {
 	struct listing l;
@@ -1779,6 +1795,8 @@ static const struct tcase cases[] = {
 	  test_write_guard_getattr, NULL },
 	{ "write counter: cache_add_attr drops a stale counter",
 	  test_write_guard_api, NULL },
+	{ "in flight: a listing elsewhere cannot discard a stat reply",
+	  test_stat_across_unrelated_listing, NULL },
 	{ "write counter: readdir in flight across a write drops child attrs",
 	  test_write_guard_readdir, NULL },
 	{ "in flight: readdir across mkdir", test_race_readdir_mkdir, NULL },
