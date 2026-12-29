@@ -94,6 +94,10 @@ jobs:
           cd build
           python3 -m pytest test/ --timeout=300 --maxfail=99 --junitxml=test-results.xml
 
+      - name: Check no tests were skipped
+        if: matrix.run_tests
+        run: python3 test/check_junit.py build/test-results.xml
+
       - name: Upload test results
         if: matrix.run_tests && always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -123,6 +127,20 @@ jobs:
             apk add --no-cache gcc musl-dev meson ninja pkgconf glib-dev fuse3-dev
             meson setup build-alpine
             ninja -C build-alpine
+            # the default layout, and one where the target starts with "-"
+            for layout in sbin:bin:../bin/sshfs bin:bin/-tools:-tools/sshfs; do
+              sbindir=${layout%%:*} rest=${layout#*:}
+              bindir=${rest%%:*} target=${rest#*:}
+              meson configure build-alpine -Dsbindir=$sbindir -Dbindir=$bindir
+              ninja -C build-alpine
+              rm -rf /tmp/stage
+              DESTDIR=/tmp/stage meson install -C build-alpine
+              for helper in mount.sshfs mount.fuse.sshfs; do
+                link=/tmp/stage/usr/local/$sbindir/$helper
+                test "$(readlink "$link")" = "$target"
+                test -x "$link"
+              done
+            done
           '
 
       - name: Upload build logs

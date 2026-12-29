@@ -1925,7 +1925,8 @@ out:
 static int sftp_check_root(struct conn *conn, const char *base_path)
 {
 	int flags;
-	uint32_t id = sftp_get_id();
+	uint8_t request = sshfs.follow_symlinks ? SSH_FXP_STAT : SSH_FXP_LSTAT;
+	uint32_t id;
 	uint32_t replid;
 	uint8_t type;
 	struct buffer buf;
@@ -1934,10 +1935,12 @@ static int sftp_check_root(struct conn *conn, const char *base_path)
 	int err = -1;
 	const char *remote_dir = base_path[0] ? base_path : ".";
 
+retry:
+	id = sftp_get_id();
 	buf_init(&buf, 0);
 	buf_add_string(&buf, remote_dir);
 	buf_to_iov(&buf, &iov[0]);
-	if (sftp_send_iov(conn, SSH_FXP_LSTAT, id, iov, 1) == -1)
+	if (sftp_send_iov(conn, request, id, iov, 1) == -1)
 		goto out;
 	buf_clear(&buf);
 	if (sftp_read(conn, &type, &buf) == -1)
@@ -1971,6 +1974,13 @@ static int sftp_check_root(struct conn *conn, const char *base_path)
 
 	if (!(flags & SSH_FILEXFER_ATTR_PERMISSIONS))
 		goto out;
+
+	/* Some servers allow LSTAT but deny STAT on ordinary directories. */
+	if (request == SSH_FXP_LSTAT && S_ISLNK(stbuf.st_mode)) {
+		buf_free(&buf);
+		request = SSH_FXP_STAT;
+		goto retry;
+	}
 
 	if (!S_ISDIR(stbuf.st_mode)) {
 		fprintf(stderr, "%s:%s: Not a directory\n", sshfs.host,
@@ -3795,6 +3805,8 @@ static int sshfs_getattr(const char *path, struct stat *stbuf,
 	int err;
 	struct buffer buf;
 	struct buffer outbuf;
+	struct conn *conn;
+	uint8_t type;
 	struct sshfs_file *sf = NULL;
 
 	if (fi != NULL && !sshfs.fstat_workaround) {
@@ -3804,23 +3816,30 @@ static int sshfs_getattr(const char *path, struct stat *stbuf,
 	}
 
 	buf_init(&buf, 0);
-	if(sf == NULL) {
+	if (sf == NULL) {
 		buf_add_path(&buf, path);
-		err = sftp_request(get_conn(sf, path),
-				   sshfs.follow_symlinks ? SSH_FXP_STAT : SSH_FXP_LSTAT,
-				   &buf, SSH_FXP_ATTRS, &outbuf);
-	}
-	else {
+		conn = get_conn(NULL, path);
+		type = sshfs.follow_symlinks ? SSH_FXP_STAT : SSH_FXP_LSTAT;
+	} else {
 		buf_add_buf(&buf, &sf->handle);
-		err = sftp_request(sf->conn, SSH_FXP_FSTAT, &buf,
-				   SSH_FXP_ATTRS, &outbuf);
+		conn = sf->conn;
+		type = SSH_FXP_FSTAT;
 	}
+
+retry:
+	err = sftp_request(conn, type, &buf, SSH_FXP_ATTRS, &outbuf);
 	if (!err) {
 		err = buf_get_attrs(&outbuf, stbuf, NULL);
 #ifdef __APPLE__
 		stbuf->st_blksize = 0;
 #endif
 		buf_free(&outbuf);
+		/* Only the root follows links by default. */
+		if (!err && type == SSH_FXP_LSTAT && !path[1] &&
+		    S_ISLNK(stbuf->st_mode)) {
+			type = SSH_FXP_STAT;
+			goto retry;
+		}
 	}
 	buf_free(&buf);
 	return err;

@@ -2,6 +2,7 @@
 import subprocess
 import pytest
 import os
+import shutil
 import signal
 import stat
 import time
@@ -9,6 +10,36 @@ from os.path import join as pjoin
 from contextlib import contextmanager
 
 basename = pjoin(os.path.dirname(__file__), "..")
+
+
+# Just enough of an SFTP server for sshfs to connect: version reply to INIT,
+# a directory for the LSTAT of the remote root, "unsupported" for the rest.
+FAKE_SSH = """#!/usr/bin/env python3
+import struct, sys
+
+def read(n):
+    data = b""
+    while len(data) < n:
+        chunk = sys.stdin.buffer.read(n - len(data))
+        if not chunk:
+            sys.exit(0)
+        data += chunk
+    return data
+
+def send(kind, payload):
+    sys.stdout.buffer.write(struct.pack(">IB", len(payload) + 1, kind) + payload)
+    sys.stdout.buffer.flush()
+
+while True:
+    (size,) = struct.unpack(">I", read(4))
+    pkt = read(size)
+    if pkt[0] == 1:    # INIT
+        send(2, struct.pack(">I", 3))
+    elif pkt[0] == 7:  # LSTAT
+        send(105, pkt[1:5] + struct.pack(">II", 4, 0o40755))
+    else:
+        send(101, pkt[1:5] + struct.pack(">I", 8) + struct.pack(">II", 0, 0))
+"""
 
 
 def os_create(name):
@@ -36,9 +67,12 @@ def wait_for_mount(mount_process, mnt_dir, test_fn=os.path.ismount):
     pytest.fail("mountpoint failed to come up")
 
 
+FUSERMOUNT = "fusermount3"
+
+
 def cleanup(mount_process, mnt_dir):
     subprocess.call(
-        ["fusermount", "-z", "-u", mnt_dir],
+        [FUSERMOUNT, "-z", "-u", mnt_dir],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.STDOUT,
     )
@@ -50,7 +84,7 @@ def cleanup(mount_process, mnt_dir):
 
 
 def umount(mount_process, mnt_dir):
-    subprocess.check_call(["fusermount3", "-z", "-u", mnt_dir])
+    subprocess.check_call([FUSERMOUNT, "-z", "-u", mnt_dir])
     assert not os.path.ismount(mnt_dir)
 
     # Give mount process a little while to terminate. Popen.wait(timeout)
@@ -93,13 +127,9 @@ def fuse_test_marker():
     def skip(reason: str):
         return pytest.mark.skip(reason=reason)
 
-    with subprocess.Popen(
-        ["which", "fusermount"], stdout=subprocess.PIPE, universal_newlines=True
-    ) as which:
-        fusermount_path = which.communicate()[0].strip()
-
-    if not fusermount_path or which.returncode != 0:
-        return skip("Can't find fusermount executable")
+    fusermount_path = shutil.which(FUSERMOUNT)
+    if not fusermount_path:
+        return skip(f"Can't find {FUSERMOUNT} executable")
 
     if not os.path.exists("/dev/fuse"):
         return skip("FUSE kernel module does not seem to be loaded")
@@ -109,7 +139,7 @@ def fuse_test_marker():
 
     mode = os.stat(fusermount_path).st_mode
     if mode & stat.S_ISUID == 0:
-        return skip("fusermount executable not setuid, and we are not root.")
+        return skip(f"{FUSERMOUNT} executable not setuid, and we are not root.")
 
     try:
         fd = os.open("/dev/fuse", os.O_RDWR)
