@@ -630,6 +630,10 @@ static int collect(void *buf, const char *name, const struct stat *st,
 	struct listing *l = buf;
 
 	(void) flags;
+	if (!st) {
+		CHECK(st != NULL);
+		return 1;
+	}
 	if (l->n < MAX_ENT) {
 		g_strlcpy(l->name[l->n], name, sizeof(l->name[0]));
 		l->mode[l->n] = st->st_mode;
