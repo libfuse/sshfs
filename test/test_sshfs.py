@@ -1097,6 +1097,10 @@ def forward(src, dst, name):
                 if time.time() > deadline:
                     os._exit(1)
                 time.sleep(0.01)
+        # a "request<type>.fail" file: fail it, as a READ with a wrong handle
+        if name == "request" and os.path.exists(hold + ".fail"):
+            body = struct.pack(">B4sIiQI", 5, body[1:5], 4, -1, 0, 1)
+            head = struct.pack(">I", len(body))
         # Two numbers in this file limit the size of each READ, and make the
         # 4096 bytes at the second one unreadable.  It logs the offsets, too.
         faults = os.path.join({hold_dir!r}, "read_faults")
@@ -1245,6 +1249,34 @@ def test_changes_overtake_listing(tmpdir, capfd):
         assert stat.S_IMODE(os.lstat(chmodded).st_mode) == 0o600
         assert os.lstat(truncated).st_size == 10
         assert os.lstat(reopened).st_size == 0
+
+
+@pytest.mark.parametrize("stat_only", (False, True))
+def test_mkdir_failure(tmpdir, capfd, stat_only):
+    """A full disk must not look as if the name were taken already, but one that
+    somebody else has just taken must, even by a dangling symlink"""
+    options = ["follow_symlinks"] if stat_only else []
+    with _holding_mount(tmpdir, capfd, options) as (mnt_dir, src_dir, hold_dir):
+        if stat_only:
+            hold_dir.join("request7.fail").ensure()  # SSH_FXP_LSTAT
+        # the kernel only asks sshfs for a name that it doesn't know yet
+        mkdir = Hold(hold_dir, "request14")  # SSH_FXP_MKDIR
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                made = pool.submit(os.mkdir, pjoin(mnt_dir, "new"))
+                mkdir.wait()
+                # only LSTAT can see a dangling symlink
+                os.symlink("." if stat_only else "nowhere", pjoin(src_dir, "new"))
+            finally:
+                mkdir.release()
+            with pytest.raises(FileExistsError):
+                made.result()
+
+        hold_dir.join("request14.fail").ensure()
+        with pytest.raises(OSError) as exc:
+            os.mkdir(pjoin(mnt_dir, "full"))
+        assert exc.value.errno == errno.EPERM
+        assert not os.path.lexists(pjoin(src_dir, "full"))
 
 
 def test_listing_overtakes_queued_write(tmpdir, capfd):
