@@ -299,6 +299,13 @@ for "general", "libfuse specific", and "high-level API" options).
 Caveats / Workarounds
 =====================
 
+File caching on FreeBSD
+~~~~~~~~~~~~~~~~~~~~~~~
+
+On FreeBSD, SSHFS ignores *kernel_cache* and *auto_cache*. Keeping file
+data across opens can cause a reader to see zeros in place of unchanged
+bytes after a partial write through a write-only file descriptor.
+
 Hardlinks
 ~~~~~~~~~
 

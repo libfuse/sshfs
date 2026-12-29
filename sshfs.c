@@ -4221,6 +4221,18 @@ static int sshfs_opt_proc(void *data, const char *arg, int key,
 
 	switch (key) {
 	case FUSE_OPT_KEY_OPT:
+#ifdef __FreeBSD__
+		/*
+		 * A partial write can leave zeros in the buffer cache when
+		 * fusefs reads through a write-only handle. The next open
+		 * must discard that data, even if size and mtime match.
+		 */
+		if (!strcmp(arg, "kernel_cache") || !strcmp(arg, "auto_cache")) {
+			fprintf(stderr, "sshfs: ignoring %s on FreeBSD to avoid "
+				"zero-filled reads after partial writes\n", arg);
+			return 0;
+		}
+#endif
 		if (is_ssh_opt(arg)) {
 			tmp = g_strdup_printf("-o%s", arg);
 			ssh_add_arg(tmp);
