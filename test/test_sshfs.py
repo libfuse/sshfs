@@ -1327,6 +1327,35 @@ def test_open_during_reconnect(tmpdir, capfd):
         umount(mount_process, mnt_dir)
 
 
+def test_readdir_reply_leak(tmp_path, monkeypatch):
+    """A failed listing must free the replies that are there (LeakSanitizer)"""
+    helper = tmp_path / "fake-ssh"
+    # answers the second READDIR request first, then fails the first one
+    helper.write_text(
+        FAKE_SSH.replace(
+            "    else:\n",
+            """    elif pkt[0] == 11:  # OPENDIR
+        ids = []
+        send(102, pkt[1:5] + struct.pack(">I", 1) + b"d")
+    elif pkt[0] == 12:  # READDIR
+        ids.append(pkt[1:5])
+        if len(ids) == 2:
+            name = struct.pack(">I", 1) + b"f"
+            send(104, ids[1] + struct.pack(">I", 1) + name + name + bytes(4))
+            send(101, ids[0] + struct.pack(">III", 4, 0, 0))
+    else:
+""",
+        )
+    )
+    helper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    mnt = tmp_path / "mnt"
+    mnt.mkdir()
+    with _sshfs_mount("/", str(mnt), ["ssh_command=fake-ssh", "dir_cache=no"]):
+        with pytest.raises(PermissionError):
+            os.listdir(mnt)
+
+
 def test_direct_io(tmpdir, capfd):
     capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
     mount_process, mnt_dir, src_dir = _mount_sshfs(tmpdir, ["direct_io"])
