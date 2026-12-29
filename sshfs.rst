@@ -40,6 +40,9 @@ By default, only the mounting user will be able to access the filesystem. Access
 users can be enabled by passing ``-o allow_other``. In this case you most likely also
 want to use ``-o default_permissions``.
 
+New files are owned by the SSH login, not by the local user who creates them, see
+`Owner, group and mode of new files`_.
+
 It is recommended to run SSHFS as regular user (not as root).  For this to work the
 mountpoint must be owned by the user.  If username is omitted SSHFS will use the local
 username. If the directory is omitted, SSHFS will mount the (remote) home directory.  If
@@ -269,6 +272,26 @@ If the SSH server supports the *hardlinks* extension, SSHFS will allow
 you to create hardlinks. However, hardlinks will always appear as
 individual files when seen through an SSHFS mount, i.e. they will
 appear to have different inodes and an *st_nlink* value of 1.
+
+
+Owner, group and mode of new files
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+New files and directories are created by the SFTP server. They are owned by the account
+that the server runs as (normally the one you logged in with), not by the local user who
+created them. The server also chooses the group, and applies its own umask in addition to
+the local one. No sshfs option makes them belong to the local user on the server: ``-o
+idmap`` only changes which IDs are shown locally and which IDs ``chown`` sends.
+
+With ``-o allow_other,default_permissions``, local permission checks use the owner, group
+and mode that are shown. A local user who creates something that is not shown as theirs
+may be unable to change it afterwards: ``touch`` on a new file can fail with "Permission
+denied", and they may be unable to create anything inside a new directory. Leaving out
+``default_permissions`` avoids these errors, but then every local user can do anything
+that the SSH login can, and new files still belong to it.
+
+If files should belong to each user's own account on the server, let each user make a
+separate mount with their own SSH login.
 
 
 Rename
