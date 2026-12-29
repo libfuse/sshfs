@@ -125,6 +125,7 @@
 #define SFTP_EXT_STATVFS "statvfs@openssh.com"
 #define SFTP_EXT_HARDLINK "hardlink@openssh.com"
 #define SFTP_EXT_FSYNC "fsync@openssh.com"
+#define SFTP_EXT_LSETSTAT "lsetstat@openssh.com"
 
 #define PROTO_VERSION 3
 
@@ -408,6 +409,7 @@ struct sshfs {
 	int ext_statvfs;
 	int ext_hardlink;
 	int ext_fsync;
+	int ext_lsetstat;
 	struct fuse_operations *op;
 
 	/* statistics */
@@ -1791,6 +1793,9 @@ static int sftp_init_reply_ok(struct conn *conn, struct buffer *buf,
 			if (strcmp(ext, SFTP_EXT_FSYNC) == 0 &&
 			    strcmp(extdata, "1") == 0)
 				sshfs.ext_fsync = 1;
+			if (strcmp(ext, SFTP_EXT_LSETSTAT) == 0 &&
+			    strcmp(extdata, "1") == 0)
+				g_atomic_int_set(&sshfs.ext_lsetstat, 1);
 
 			free(ext);
 			free(extdata);
@@ -2932,6 +2937,83 @@ static inline struct sshfs_file *get_sshfs_file(struct fuse_file_info *fi)
 	return (struct sshfs_file *) (uintptr_t) fi->fh;
 }
 
+static int sshfs_getattr(const char *path, struct stat *stbuf,
+			 struct fuse_file_info *fi);
+
+static int sftp_setattr(struct conn *conn, uint8_t type, const char *path,
+			struct sshfs_file *sf, uint32_t flags,
+			const struct buffer *attrs)
+{
+	struct buffer buf;
+	int err;
+
+	buf_init(&buf, 0);
+	if (type == SSH_FXP_EXTENDED)
+		buf_add_string(&buf, SFTP_EXT_LSETSTAT);
+	if (sf != NULL)
+		buf_add_buf(&buf, &sf->handle);
+	else
+		buf_add_path(&buf, path);
+	buf_add_uint32(&buf, flags);
+	buf_add_buf(&buf, attrs);
+	err = sftp_request(conn, type, &buf, SSH_FXP_STATUS, NULL);
+	buf_free(&buf);
+	return err;
+}
+
+/*
+ * SETSTAT follows symlinks on the server.  The kernel resolves links itself,
+ * so a request that names a link is meant for the link: lsetstat changes it,
+ * without reaching its target.
+ */
+static int sshfs_setattr(struct conn *conn, const char *path,
+			 struct sshfs_file *sf, uint32_t flags,
+			 const struct buffer *attrs)
+{
+	int use_lsetstat = !sshfs.follow_symlinks &&
+			   g_atomic_int_get(&sshfs.ext_lsetstat);
+	struct stat st;
+	int err, lerr;
+
+	if (sf != NULL)
+		return sftp_setattr(conn, SSH_FXP_FSETSTAT, path, sf, flags,
+				    attrs);
+	/* The root is shown as the directory, even if it is a link to one */
+	if (!path[1])
+		return sftp_setattr(conn, SSH_FXP_SETSTAT, path, NULL, flags,
+				    attrs);
+#ifdef __linux__
+	/* Linux never asks to change the mode of a link */
+	if (flags == SSH_FILEXFER_ATTR_PERMISSIONS)
+		use_lsetstat = 0;
+#endif
+
+	if (use_lsetstat) {
+		err = sftp_setattr(conn, SSH_FXP_EXTENDED, path, NULL, flags,
+				   attrs);
+		if (!err || err == -EIO)
+			return err;
+		/* the server's lsetstat may be at fault: what is path? */
+		lerr = sshfs_getattr(path, &st, NULL);
+		if (lerr)
+			return lerr;
+		if (S_ISLNK(st.st_mode)) {
+			/*
+			 * Success is reported where the server can't or may not
+			 * make the change, so that cp -a and the like keep
+			 * working.  Some servers answer "no such file" for any
+			 * path.
+			 */
+			if (flags == SSH_FILEXFER_ATTR_PERMISSIONS ||
+			    err == -EACCES || err == -EOPNOTSUPP ||
+			    err == -ENOENT)
+				return 0;
+			return err;
+		}
+	}
+	return sftp_setattr(conn, SSH_FXP_SETSTAT, path, NULL, flags, attrs);
+}
+
 static int sshfs_chmod(const char *path, mode_t mode,
                        struct fuse_file_info *fi)
 {
@@ -2947,20 +3029,12 @@ static int sshfs_chmod(const char *path, mode_t mode,
 	}
 
 	buf_init(&buf, 0);
-	if (sf == NULL)
-		buf_add_path(&buf, path);
-	else
-		buf_add_buf(&buf, &sf->handle);
-
-	buf_add_uint32(&buf, SSH_FILEXFER_ATTR_PERMISSIONS);
 	buf_add_uint32(&buf, mode);
 
-	/* FIXME: really needs LSETSTAT extension (debian Bug#640038) */
 	// Commutes with pending write(), so we can use any connection
 	// if the file is not open.
-	err = sftp_request(get_conn(sf, NULL),
-			   sf == NULL ? SSH_FXP_SETSTAT : SSH_FXP_FSETSTAT,
-			   &buf, SSH_FXP_STATUS, NULL);
+	err = sshfs_setattr(get_conn(sf, NULL), path, sf,
+			    SSH_FILEXFER_ATTR_PERMISSIONS, &buf);
 	buf_free(&buf);
 	return err;
 }
@@ -2985,27 +3059,22 @@ static int sshfs_chown(const char *path, uid_t uid, gid_t gid,
 		if (gid == sshfs.local_gid)
 			gid = sshfs.remote_gid;
 	}
-	if (sshfs.idmap == IDMAP_FILE && sshfs.r_uid_map)
+	/* -1 means "leave unchanged" and has no mapping */
+	if (sshfs.idmap == IDMAP_FILE && sshfs.r_uid_map && uid != (uid_t) -1)
 		if(translate_id(&uid, sshfs.r_uid_map) == -1)
 			return -EPERM;
-	if (sshfs.idmap == IDMAP_FILE && sshfs.r_gid_map)
+	if (sshfs.idmap == IDMAP_FILE && sshfs.r_gid_map && gid != (gid_t) -1)
 		if (translate_id(&gid, sshfs.r_gid_map) == -1)
 			return -EPERM;
 
 	buf_init(&buf, 0);
-	if (sf == NULL)
-		buf_add_path(&buf, path);
-	else
-		buf_add_buf(&buf, &sf->handle);
-	buf_add_uint32(&buf, SSH_FILEXFER_ATTR_UIDGID);
 	buf_add_uint32(&buf, uid);
 	buf_add_uint32(&buf, gid);
 
 	// Commutes with pending write(), so we can use any connection
 	// if the file is not open.
-	err = sftp_request(get_conn(sf, NULL),
-			   sf == NULL ? SSH_FXP_SETSTAT : SSH_FXP_FSETSTAT,
-			   &buf, SSH_FXP_STATUS, NULL);
+	err = sshfs_setattr(get_conn(sf, NULL), path, sf,
+			    SSH_FILEXFER_ATTR_UIDGID, &buf);
 	buf_free(&buf);
 	return err;
 }
@@ -3019,9 +3088,6 @@ static void sshfs_inc_modifver(void)
 	sshfs.modifver++;
 	pthread_mutex_unlock(&sshfs.lock);
 }
-
-static int sshfs_getattr(const char *path, struct stat *stbuf,
-			 struct fuse_file_info *fi);
 
 /*
  * SSH_FILEXFER_ATTR_ACMODTIME always sets both atime and mtime, so a time the
@@ -3067,17 +3133,11 @@ static int sshfs_utimens(const char *path, const struct timespec tv[2],
 	msec = utimens_resolve(&tv[1], cur.st_mtime, now);
 
 	buf_init(&buf, 0);
-	if (sf == NULL)
-		buf_add_path(&buf, path);
-	else
-		buf_add_buf(&buf, &sf->handle);
-	buf_add_uint32(&buf, SSH_FILEXFER_ATTR_ACMODTIME);
 	buf_add_uint32(&buf, asec);
 	buf_add_uint32(&buf, msec);
 
-	err = sftp_request(get_conn(sf, path),
-			   sf == NULL ? SSH_FXP_SETSTAT : SSH_FXP_FSETSTAT,
-			   &buf, SSH_FXP_STATUS, NULL);
+	err = sshfs_setattr(get_conn(sf, path), path, sf,
+			    SSH_FILEXFER_ATTR_ACMODTIME, &buf);
 	buf_free(&buf);
 	return err;
 }

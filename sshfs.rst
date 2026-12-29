@@ -271,6 +271,23 @@ individual files when seen through an SSHFS mount, i.e. they will
 appear to have different inodes and an *st_nlink* value of 1.
 
 
+The same file under two paths
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Copying or moving a file onto itself through a second path can empty or delete
+it, even if ``cp`` reports success. Tools such as ``cp``, ``mv``, ``install``
+and ``rsync --remove-source-files`` may fail to recognise that it is one file
+when the two paths are:
+
+* a local directory and an SSHFS mount of it,
+* two SSHFS mounts that show the same files,
+* or, inside one mount, two hardlinks, both sides of a bind mount on the
+  server, or a symlink and its target with ``-o follow_symlinks``.
+
+If you need an SSHFS mount in a second place, bind-mount the existing one there
+instead of mounting it again. Then these tools can recognise the file.
+
+
 Rename
 ~~~~~~
 
@@ -283,6 +300,22 @@ workaround=rename`. However, in this case it is still possible that
 someone (or something) recreates the destination file after SSHFS has
 removed it, but before SSHFS had the time to rename the old file. In
 this case, the rename will still fail.
+
+
+Attributes of symbolic links
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Changing the owner or timestamps of a symbolic link needs a server with the
+*lsetstat* extension, such as OpenSSH 8.0 or later. With any other server, the
+change reaches what the link points to. Where the server can't change the mode
+of a link, or denies permission to change a link's owner, group or timestamps,
+SSHFS leaves the link as it is and reports success, so ``chown -h`` can succeed
+although the owner stays the same.
+
+Microsoft's OpenSSH server changes the target of the link despite the
+extension. A change can also still reach a link's target if a parent directory
+is a symbolic link or Windows junction, and a change of the mode if a file was
+replaced with a link on the server after SSHFS last looked at it.
 
 
 Permission denied when moving files across remote filesystems
