@@ -2753,21 +2753,31 @@ static int sshfs_releasedir(const char *path, struct fuse_file_info *fi)
 static int sshfs_mkdir(const char *path, mode_t mode)
 {
 	int err;
+	struct conn *conn;
 	struct buffer buf;
 	buf_init(&buf, 0);
 	buf_add_path(&buf, path);
 	buf_add_uint32(&buf, SSH_FILEXFER_ATTR_PERMISSIONS);
 	buf_add_uint32(&buf, mode);
 	// Commutes with pending write(), so we can use any connection
-	err = sftp_request(get_conn(NULL, NULL), SSH_FXP_MKDIR, &buf, SSH_FXP_STATUS, NULL);
-	buf_free(&buf);
+	conn = get_conn(NULL, NULL);
+	err = sftp_request(conn, SSH_FXP_MKDIR, &buf, SSH_FXP_STATUS, NULL);
 
 	if (err == -EPERM) {
-		if (sshfs.op->access(path, R_OK) == 0) {
-			return -EEXIST;
+		struct buffer attrs;
+
+		/* A generic failure can mean EEXIST, even for a dangling symlink.
+		   With follow_symlinks, the server may allow only STAT. */
+		buf_clear(&buf);
+		buf_add_path(&buf, path);
+		if (!sftp_request(conn, SSH_FXP_LSTAT, &buf, SSH_FXP_ATTRS, &attrs) ||
+		    (sshfs.follow_symlinks &&
+		     !sftp_request(conn, SSH_FXP_STAT, &buf, SSH_FXP_ATTRS, &attrs))) {
+			buf_free(&attrs);
+			err = -EEXIST;
 		}
 	}
-
+	buf_free(&buf);
 	return err;
 }
 
