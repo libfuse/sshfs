@@ -2279,8 +2279,9 @@ static void report_blocked_symlink(const char *path)
 	name = g_strescape(full, NULL);
 	msg = g_strdup_printf("blocked symlink %s, its target is absolute or "
 			      "could leave the mount; if you trust the server "
-			      "and everyone who can change its files, use "
-			      "-o no_contain_symlinks to allow it", name);
+			      "and everyone who can change its files, drop "
+			      "-o contain_symlinks or use "
+			      "-o no_contain_symlinks", name);
 	if (sshfs.foreground)
 		fprintf(stderr, "sshfs: %s\n", msg);
 	else
@@ -4052,9 +4053,9 @@ static void usage(const char *progname)
 "    -o disable_hardlink    link(2) will return with errno set to ENOSYS\n"
 "    -o transform_symlinks  transform absolute symlinks to relative\n"
 "    -o contain_symlinks    reject absolute symlinks and symlinks that could\n"
-"                           leave the mount through ..\n"
-"                           (enabled by default; disable with no_contain_symlinks)\n"
+"                           leave the mount through .. (for untrusted servers)\n"
 "    -o no_contain_symlinks allow all symlink targets including absolute and ..\n"
+"                           (default)\n"
 "    -o follow_symlinks     follow symlinks on the server\n"
 "    -o no_check_root       don't check for existence of 'dir' on server\n"
 "    -o password_stdin      read password from stdin (only for pam_mount!)\n"
@@ -4632,7 +4633,7 @@ int main(int argc, char *argv[])
 	sshfs.max_conns = 1;
 	sshfs.ptyfd = -1;
 	sshfs.dir_cache = 1;
-	sshfs.contain_symlinks = 1;
+	sshfs.contain_symlinks = 0;
 	sshfs.show_help = 0;
 	sshfs.show_version = 0;
 	sshfs.singlethread = 0;
