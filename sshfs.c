@@ -3670,11 +3670,16 @@ static int sshfs_read(const char *path, char *rbuf, size_t size, off_t offset,
 			done += res;
 	} while (res > 0 && done < size && offset + (off_t) done < sf->size);
 
+#ifndef __linux__
 	/*
 	 * To write a part of a block, FreeBSD first reads the block, even with a
 	 * handle that is only open for writing, which servers refuse.
 	 */
-	if (res < 0 && (fi->flags & O_ACCMODE) != O_WRONLY)
+	if (res < 0 && (fi->flags & O_ACCMODE) == O_WRONLY)
+		return done;
+#endif
+	/* Linux takes a short reply for the end of the file, so give the error */
+	if (res < 0)
 		return res;
 	return done;
 }
