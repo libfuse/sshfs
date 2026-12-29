@@ -12,10 +12,9 @@ from contextlib import contextmanager
 basename = pjoin(os.path.dirname(__file__), "..")
 
 
-# Just enough of an SFTP server for sshfs to connect: version reply to INIT,
-# a directory for the LSTAT of the remote root, "unsupported" for the rest.
+# A minimal SFTP server with a directory owned by a different user and two links.
 FAKE_SSH = """#!/usr/bin/env python3
-import struct, sys
+import os, struct, sys
 
 def read(n):
     data = b""
@@ -36,7 +35,12 @@ while True:
     if pkt[0] == 1:    # INIT
         send(2, struct.pack(">I", 3))
     elif pkt[0] == 7:  # LSTAT
-        send(105, pkt[1:5] + struct.pack(">II", 4, 0o40755))
+        mode = 0o120777 if pkt[9:] in (b"/short", b"/long") else 0o40755
+        attrs = struct.pack(">IIII", 6, os.getuid() + 1, os.getgid() + 1, mode)
+        send(105, pkt[1:5] + attrs)
+    elif pkt[0] == 19:  # READLINK
+        target = b"a/" * 4096 if pkt[9:] == b"/long" else b"a"
+        send(104, pkt[1:5] + struct.pack(">II", 1, len(target)) + target + bytes(8))
     else:
         send(101, pkt[1:5] + struct.pack(">I", 8) + struct.pack(">II", 0, 0))
 """

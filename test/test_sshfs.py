@@ -20,6 +20,7 @@ import errno
 import grp
 import pwd
 import signal
+import socket
 from concurrent.futures import ThreadPoolExecutor
 from tempfile import NamedTemporaryFile
 from contextlib import contextmanager, suppress
@@ -1525,14 +1526,27 @@ def test_open_during_reconnect(tmpdir, capfd):
         umount(mount_process, mnt_dir)
 
 
-def test_readdir_reply_leak(tmp_path, monkeypatch):
-    """A failed listing must free the replies that are there (LeakSanitizer)"""
+@pytest.fixture
+def fake_mount(tmp_path, monkeypatch):
+    mnt = tmp_path / "mnt"
+    mnt.mkdir()
     helper = tmp_path / "fake-ssh"
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+
+    def mount(script=FAKE_SSH, opts=(), stdin=None):
+        helper.write_text(script)
+        helper.chmod(0o755)
+        return _sshfs_mount("/", mnt, ["ssh_command=fake-ssh", "dir_cache=no", *opts], stdin=stdin)
+
+    return mount
+
+
+def test_readdir_reply_leak(fake_mount):
+    """A failed listing must free the replies that are there (LeakSanitizer)"""
     # answers the second READDIR request first, then fails the first one
-    helper.write_text(
-        FAKE_SSH.replace(
-            "    else:\n",
-            """    elif pkt[0] == 11:  # OPENDIR
+    script = FAKE_SSH.replace(
+        "    else:\n",
+        """    elif pkt[0] == 11:  # OPENDIR
         ids = []
         send(102, pkt[1:5] + struct.pack(">I", 1) + b"d")
     elif pkt[0] == 12:  # READDIR
@@ -1543,13 +1557,8 @@ def test_readdir_reply_leak(tmp_path, monkeypatch):
             send(101, ids[0] + struct.pack(">III", 4, 0, 0))
     else:
 """,
-        )
     )
-    helper.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    mnt = tmp_path / "mnt"
-    mnt.mkdir()
-    with _sshfs_mount("/", str(mnt), ["ssh_command=fake-ssh", "dir_cache=no"]):
+    with fake_mount(script) as mnt:
         with pytest.raises(PermissionError):
             os.listdir(mnt)
 
@@ -1579,7 +1588,7 @@ def test_direct_io(tmpdir, capfd):
 
 
 @contextmanager
-def _sshfs_mount(src_dir, mnt_dir, extra_opts=None, kill=False):
+def _sshfs_mount(src_dir, mnt_dir, extra_opts=None, kill=False, stdin=None):
     """Mount src_dir via sshfs, yield, then unmount.
 
     With *kill*, sshfs is killed instead of exiting by itself.
@@ -1594,7 +1603,7 @@ def _sshfs_mount(src_dir, mnt_dir, extra_opts=None, kill=False):
             cmdline += ["-o", opt]
     new_env = dict(os.environ)
     new_env["G_DEBUG"] = "fatal-warnings"
-    mount_process = subprocess.Popen(cmdline, env=new_env)
+    mount_process = subprocess.Popen(cmdline, env=new_env, stdin=stdin)
     try:
         wait_for_mount(mount_process, mnt_dir)
         yield mnt_dir
@@ -1656,20 +1665,64 @@ def test_contain_symlinks(tmpdir, capfd) -> None:
 
 
 @pytest.mark.parametrize("request_type, extra_opts", [
-    (7, []),                    # LSTAT
-    (17, ["follow_symlinks"]),  # STAT
+    (7, ["idmap=none"]),                      # LSTAT
+    (17, ["follow_symlinks", "idmap=user"]),  # STAT
 ])
-def test_mount_one_stat(tmp_path, monkeypatch, request_type, extra_opts):
+def test_mount_one_stat(fake_mount, request_type, extra_opts):
     """An ordinary directory works if the server knows only LSTAT or STAT."""
-    helper = tmp_path / "fake-ssh"
-    helper.write_text(FAKE_SSH.replace("pkt[0] == 7:", f"pkt[0] == {request_type}:"))
-    helper.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    mnt = tmp_path / "mnt"
-    mnt.mkdir()
-    opts = ["ssh_command=fake-ssh", "dir_cache=no", "idmap=none"]
-    with _sshfs_mount("/", str(mnt), opts + extra_opts):
-        assert stat.S_ISDIR(os.lstat(mnt).st_mode)
+    script = FAKE_SSH.replace("pkt[0] == 7:", f"pkt[0] == {request_type}:")
+    with fake_mount(script, extra_opts) as mnt:
+        st = os.lstat(mnt)
+        assert stat.S_ISDIR(st.st_mode)
+        if "idmap=user" in extra_opts:
+            assert (st.st_uid, st.st_gid) == (os.getuid(), os.getgid())
+        else:
+            assert (st.st_uid, st.st_gid) == (os.getuid() + 1, os.getgid() + 1)
+
+
+def test_readlink_too_long(fake_mount):
+    """A target that won't fit must fail instead of returning a prefix."""
+    with fake_mount() as mnt:
+        assert os.readlink(mnt / "short") == "a"
+        try:
+            target = os.readlink(mnt / "long")
+        except OSError as exc:
+            assert exc.errno == errno.ENAMETOOLONG
+        else:
+            raise AssertionError(f"readlink returned {len(target)} bytes")
+
+
+def test_password_stdin(fake_mount):
+    """The simulated prompt needs the complete line, including its newline."""
+    prompt = """#!/usr/bin/env python3
+import getpass, signal
+signal.alarm(10)
+if getpass.getpass() != "test":
+    raise SystemExit(1)
+signal.alarm(0)
+"""
+    with NamedTemporaryFile() as line:
+        line.write(b"test\n")
+        line.seek(0)
+        with fake_mount(prompt + FAKE_SSH, ["password_stdin"], stdin=line) as mnt:
+            assert mnt.is_dir()
+
+
+def test_directport(tmp_path):
+    """Speak SFTP directly over a loopback socket, without starting ssh."""
+    def serve():
+        conn, _ = listener.accept()
+        with conn:
+            subprocess.run([sys.executable, "-c", FAKE_SSH], stdin=conn, stdout=conn,
+                           check=True, timeout=20)
+
+    with socket.create_server(("127.0.0.1", 0)) as listener, ThreadPoolExecutor(1) as pool:
+        listener.settimeout(10)
+        server = pool.submit(serve)
+        opts = [f"directport={listener.getsockname()[1]}", "ssh_command=false"]
+        with _sshfs_mount("/", tmp_path, opts):
+            assert os.readlink(tmp_path / "short") == "a"
+        server.result()
 
 
 @pytest.mark.parametrize("extra_opts", [[], ["follow_symlinks"]])
