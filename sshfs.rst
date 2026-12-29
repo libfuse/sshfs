@@ -285,6 +285,22 @@ removed it, but before SSHFS had the time to rename the old file. In
 this case, the rename will still fail.
 
 
+Attributes of symbolic links
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Changing the owner or timestamps of a symbolic link needs a server with the
+*lsetstat* extension, such as OpenSSH 8.0 or later. With any other server, the
+change reaches what the link points to. Where the server can't change the mode
+of a link, or denies permission to change a link's owner, group or timestamps,
+SSHFS leaves the link as it is and reports success, so ``chown -h`` can succeed
+although the owner stays the same.
+
+Microsoft's OpenSSH server changes the target of the link despite the
+extension. A change can also still reach a link's target if a parent directory
+is a symbolic link or Windows junction, and a change of the mode if a file was
+replaced with a link on the server after SSHFS last looked at it.
+
+
 Permission denied when moving files across remote filesystems
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

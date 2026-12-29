@@ -13,6 +13,7 @@ import sys
 import time
 import pytest
 import stat
+import struct
 import shutil
 import filecmp
 import errno
@@ -933,6 +934,10 @@ def test_follow_symlinks(tmpdir, capfd):
         assert os.readlink(link) == target_name
         os.unlink(pjoin(src_dir, dangling))
 
+        # Setting a time through the link changes the target
+        os.utime(mnt_link, (1000000, 1000000))
+        assert os.stat(target).st_mtime == 1000000
+
         # A genuinely absent target is still renamed
         fresh, moved = name_generator(), name_generator()
         os.symlink(target_name, pjoin(src_dir, fresh))
@@ -949,6 +954,79 @@ def test_follow_symlinks(tmpdir, capfd):
 
         os.unlink(link)
         os.unlink(target)
+    except Exception:
+        cleanup(mount_process, mnt_dir)
+        raise
+    else:
+        umount(mount_process, mnt_dir)
+
+
+def _skip_without_lsetstat(server):
+    with subprocess.Popen([server], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as sftp:
+        sftp.stdin.write(struct.pack(">IBI", 5, 1, 3))  # INIT, version 3
+        sftp.stdin.flush()  # stdin stays open, or the server may exit unheard
+        (size,) = struct.unpack(">I", sftp.stdout.read(4))
+        if b"lsetstat@openssh.com" not in sftp.stdout.read(size):
+            pytest.skip("server without lsetstat")
+
+
+def test_symlink_setattr_with_lsetstat(tmpdir, capfd):
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+
+    server = _find_sftp_server()
+    _skip_without_lsetstat(server)
+
+    # the kernel keeps what it knows, for the replaced file below
+    mount_process, mnt_dir, src_dir = _mount_sshfs(
+        tmpdir, [f"sftp_server={server}", "entry_timeout=60", "attr_timeout=60"]
+    )
+    try:
+        target = pjoin(src_dir, "target")
+        with open(target, "wb"):
+            pass
+        os.utime(target, (1000000, 1000000))
+        os.symlink("target", pjoin(src_dir, "link"))
+        os.symlink("missing", pjoin(src_dir, "dangling"))
+        ctime = os.stat(target).st_ctime_ns
+        safe_sleep(0.1)
+
+        for name in ("link", "dangling"):
+            path = pjoin(mnt_dir, name)
+            os.chown(path, os.getuid(), os.getgid(), follow_symlinks=False)
+            os.utime(path, (2000000, 2000000), follow_symlinks=False)
+            assert os.lstat(pjoin(src_dir, name)).st_mtime == 2000000
+
+        if os.getuid() != 0:
+            # A change the server denies is no error for a link
+            os.chown(pjoin(mnt_dir, "link"), 0, -1, follow_symlinks=False)
+            assert os.lstat(pjoin(src_dir, "link")).st_uid == os.getuid()
+
+        # Only one of the two times, the other one is kept
+        subprocess.check_call(["touch", "-h", "-m", pjoin(mnt_dir, "link")])
+        st = os.lstat(pjoin(src_dir, "link"))
+        assert st.st_atime == 2000000 and st.st_mtime != 2000000
+
+        if sys.platform != "linux":  # which can't ask for the mode of a link
+            mode = os.stat(target).st_mode
+            os.chmod(pjoin(mnt_dir, "link"), 0o700, follow_symlinks=False)
+            assert os.stat(target).st_mode == mode
+
+        # A file that is replaced with a link on the server: the times are the
+        # link's, though the kernel may report that the type changed
+        name = pjoin(src_dir, "file")
+        with open(name, "wb"):
+            pass
+        os.stat(pjoin(mnt_dir, "file"))
+        os.unlink(name)
+        os.symlink("target", name)
+        try:
+            os.utime(pjoin(mnt_dir, "file"), (3000000, 3000000))
+        except OSError:
+            pass
+        assert os.lstat(name).st_mtime == 3000000
+
+        st = os.stat(target)
+        assert (st.st_mtime, st.st_ctime_ns) == (1000000, ctime)
     except Exception:
         cleanup(mount_process, mnt_dir)
         raise
@@ -989,6 +1067,13 @@ def forward(src, dst, name):
             elif offset < bad:
                 size = min(size, limit, bad - offset)
                 body = body[:-12] + struct.pack(">QI", offset, size)
+        # Point every lsetstat at a path that isn't there, so that the server
+        # answers "no such file", as some servers always do
+        refuse = os.path.join({hold_dir!r}, "refuse_lsetstat")
+        if body[9:29] == b"lsetstat@openssh.com" and os.path.exists(refuse):
+            end = 33 + struct.unpack(">I", body[29:33])[0]
+            body = body[:29] + struct.pack(">I", 8) + b"/nowhere" + body[end:]
+            head = struct.pack(">I", len(body))
         dst.write(head + body)
         dst.flush()
 
@@ -1021,13 +1106,7 @@ class Hold:
             os.unlink(self.path)
 
 
-@contextmanager
-def _holding_mount(tmpdir, capfd, options=()):
-    """Mount through HOLDING_SERVER
-
-    There are two connections, because one that is held blocks everything on it.
-    """
-    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+def _find_sftp_server():
     for server in (
         "/usr/lib/openssh/sftp-server",
         "/usr/libexec/openssh/sftp-server",
@@ -1035,9 +1114,18 @@ def _holding_mount(tmpdir, capfd, options=()):
         "/usr/lib/ssh/sftp-server",
     ):
         if os.path.exists(server):
-            break
-    else:
-        pytest.skip("sftp-server not found")
+            return server
+    pytest.skip("sftp-server not found")
+
+
+@contextmanager
+def _holding_mount(tmpdir, capfd, options=()):
+    """Mount through HOLDING_SERVER
+
+    There are two connections, because one that is held blocks everything on it.
+    """
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+    server = _find_sftp_server()
 
     hold_dir = tmpdir.mkdir("hold")
     script = tmpdir.join("holding_server")
@@ -1059,6 +1147,24 @@ def _holding_mount(tmpdir, capfd, options=()):
         raise
     else:
         umount(mount_process, mnt_dir)
+
+
+def test_symlink_setattr_with_refused_lsetstat(tmpdir, capfd):
+    _skip_without_lsetstat(_find_sftp_server())
+    with _holding_mount(tmpdir, capfd) as (mnt_dir, src_dir, hold_dir):
+        target = pjoin(src_dir, "target")
+        with open(target, "wb"):
+            pass
+        os.symlink("target", pjoin(src_dir, "link"))
+        hold_dir.join("refuse_lsetstat").ensure()
+
+        # What is not a link is set as before
+        os.utime(pjoin(mnt_dir, "target"), (1000000, 1000000))
+        assert os.stat(target).st_mtime == 1000000
+
+        # and a link is left alone, without an error
+        os.utime(pjoin(mnt_dir, "link"), (2000000,) * 2, follow_symlinks=False)
+        assert os.stat(target).st_mtime == 1000000
 
 
 def _start_held_listing(mnt_dir, hold_dir):
@@ -1358,7 +1464,11 @@ def test_mount_symlink(tmpdir, capfd, extra_opts) -> None:
     os.symlink("src/file", file_link)
     os.symlink("nowhere", dangling)
 
+    gid = next((g for g in os.getgroups() if g != os.getgid()), os.getgid())
+
     for path in (link, chain):
+        os.utime(src_dir, (2000000, 2000000))
+        before = [os.lstat(p) for p in (link, chain)]
         with _sshfs_mount(path, mnt_dir, extra_opts):
             assert stat.S_ISDIR(os.lstat(mnt_dir).st_mode)
             # Before the listing puts it into the cache
@@ -1373,6 +1483,15 @@ def test_mount_symlink(tmpdir, capfd, extra_opts) -> None:
                 with pytest.raises(OSError) as exc_info:
                     os.readlink(pjoin(mnt_dir, "dotdot"))
                 assert exc_info.value.errno == errno.EPERM
+
+            # A change of the mount point is a change of the directory
+            os.utime(mnt_dir, (1000000, 1000000))
+            os.chown(mnt_dir, -1, gid)
+            st = os.stat(src_dir)
+            assert (st.st_mtime, st.st_gid) == (1000000, gid)
+            for p, old in zip((link, chain), before):
+                new = os.lstat(p)
+                assert (new.st_mtime_ns, new.st_gid) == (old.st_mtime_ns, old.st_gid)
 
     # A symlink to anything but a directory is still refused
     for path, message in (
