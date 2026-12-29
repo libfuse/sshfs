@@ -17,6 +17,8 @@ import struct
 import shutil
 import filecmp
 import errno
+import grp
+import pwd
 from concurrent.futures import ThreadPoolExecutor
 from tempfile import NamedTemporaryFile
 from contextlib import contextmanager
@@ -896,6 +898,39 @@ def test_disable_hardlink(tmpdir, capfd):
         raise
     else:
         umount(mount_process, mnt_dir)
+
+
+def test_idmap_file_chown_one_id(tmpdir, capfd):
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+    _check_ssh_localhost()
+    mnt_dir = str(tmpdir.mkdir("mnt"))
+    src_dir = str(tmpdir.mkdir("src"))
+    open(pjoin(src_dir, "file"), "w").close()
+    st = os.stat(pjoin(src_dir, "file"))
+    uid, gid = st.st_uid, st.st_gid
+
+    # The maps cover only the owner and group of the file
+    opts = ["idmap=file"]
+    for opt, name, num in (
+        ("uidfile", pwd.getpwuid(uid).pw_name, uid),
+        ("gidfile", grp.getgrgid(gid).gr_name, gid),
+    ):
+        mapfile = tmpdir.join(opt)
+        mapfile.write(f"{name}:{num}\n")
+        mapfile.chmod(0o600)
+        opts.append(f"{opt}={mapfile}")
+
+    with _sshfs_mount(src_dir, mnt_dir, opts):
+        path = pjoin(mnt_dir, "file")
+        # chown() passes -1 for the ID that is to be left alone
+        os.chown(path, uid, -1)
+        os.chown(path, -1, gid)
+
+        # An ID that is missing from its map is still refused
+        for ids in ((uid + 1, -1), (-1, gid + 1)):
+            with pytest.raises(OSError) as exc_info:
+                os.chown(path, *ids)
+            assert exc_info.value.errno == errno.EPERM
 
 
 def test_follow_symlinks(tmpdir, capfd):
