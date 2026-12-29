@@ -60,8 +60,6 @@ jobs:
         run: |
           test -e /dev/fuse
           command -v fusermount3
-          # test/util.py looks for the legacy name and skips the mount tests without it
-          command -v fusermount || sudo ln -s "$(command -v fusermount3)" /usr/local/bin/fusermount
 
       - name: Build
         env:
