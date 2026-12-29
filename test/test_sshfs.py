@@ -921,6 +921,8 @@ def test_idmap_file_chown_one_id(tmpdir, capfd):
         mapfile.write(f"{name}:{num}\n")
         mapfile.chmod(0o600)
         opts.append(f"{opt}={mapfile}")
+    if uid != 0:
+        tmpdir.join("uidfile").write("root:0\n", mode="a")
 
     with _sshfs_mount(src_dir, mnt_dir, opts):
         path = pjoin(mnt_dir, "file")
@@ -928,8 +930,12 @@ def test_idmap_file_chown_one_id(tmpdir, capfd):
         os.chown(path, uid, -1)
         os.chown(path, -1, gid)
 
-        # An ID that is missing from its map is still refused
-        for ids in ((uid + 1, -1), (-1, gid + 1)):
+        # An ID that is missing from its map is still refused, and the server
+        # refuses to give a file away.  Programs ignore EPERM, but not EACCES.
+        refused = [(uid + 1, -1), (-1, gid + 1)]
+        if uid != 0:
+            refused.append((0, -1))
+        for ids in refused:
             with pytest.raises(OSError) as exc_info:
                 os.chown(path, *ids)
             assert exc_info.value.errno == errno.EPERM

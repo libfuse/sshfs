@@ -3076,7 +3076,8 @@ static int sshfs_chown(const char *path, uid_t uid, gid_t gid,
 	err = sshfs_setattr(get_conn(sf, NULL), path, sf,
 			    SSH_FILEXFER_ATTR_UIDGID, &buf);
 	buf_free(&buf);
-	return err;
+	/* What chown(2) says; patch and older versions of cp ignore no other. */
+	return err == -EACCES ? -EPERM : err;
 }
 
 static int sshfs_truncate_workaround(const char *path, off_t size,
