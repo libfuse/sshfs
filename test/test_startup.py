@@ -6,6 +6,8 @@ import subprocess
 import sys
 from os.path import join as pjoin
 
+import pytest
+
 from util import base_cmdline, basename, fuse_test_marker, run_isolated
 
 # Linux mounts before connecting to SSH, so it needs FUSE. macFUSE 5.3.3+ does
@@ -82,12 +84,15 @@ def test_backslash_escape(tmpdir, capfd):
         assert "executing </dev/null> " + args in captured.err
 
 
-def test_ssh_exec_failure(tmp_path):
+@pytest.mark.parametrize("options", [
+    ["-f"], ["-v"], ["-o", "verbose"], ["-o", "sshfs_verbose"],
+])
+def test_ssh_exec_failure(tmp_path, options):
     """An SSH exec error must report failure and exit promptly."""
     mnt_dir = tmp_path / "mnt"
     mnt_dir.mkdir()
     cmdline = base_cmdline + [
-        pjoin(basename, "sshfs"), "-f", "-o", "ssh_command=/dev/null",
+        pjoin(basename, "sshfs"), *options, "-o", "ssh_command=/dev/null",
         "localhost:/", str(mnt_dir),
     ]
 

@@ -378,6 +378,7 @@ struct sshfs {
 	int sync_readdir;
 	int direct_io;
 	int debug;
+	int verbose;
 	int foreground;
 	int reconnect;
 	int delay_connect;
@@ -555,6 +556,9 @@ static struct fuse_opt sshfs_opts[] = {
 	SSHFS_OPT("--version",	show_version, 1),
 	SSHFS_OPT("-d",		debug, 1),
 	SSHFS_OPT("debug",	debug, 1),
+	SSHFS_OPT("-v",		verbose, 1),
+	SSHFS_OPT("verbose",	verbose, 1),
+	SSHFS_OPT("sshfs_verbose", verbose, 1),
 	SSHFS_OPT("-f",		foreground, 1),
 	SSHFS_OPT("-s",		singlethread, 1),
 
@@ -1227,7 +1231,7 @@ static int start_ssh(struct conn *conn)
 			perror("failed to redirect input/output");
 			_exit(1);
 		}
-		if (!sshfs.foreground && devnull != -1)
+		if (!sshfs.verbose && !sshfs.foreground && devnull != -1)
 			dup2(devnull, 2);
 
 		close(devnull);
@@ -4132,6 +4136,7 @@ static void usage(const char *progname)
 "\n"
 "    -h   --help            print help\n"
 "    -V   --version         print version\n"
+"    -v                     keep ssh stderr open when going into the background\n"
 "    -f                     foreground operation\n"
 "    -s                     disable multi-threaded operation\n"
 "    -p PORT                equivalent to '-o port=PORT'\n"
