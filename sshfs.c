@@ -218,9 +218,10 @@
 
 /*
  * One connection to the server.  Handles are only valid on the connection that
- * gave them out, so it is never opened again after it was lost.  With -o
- * reconnect a new one takes its place in sshfs.conns, and requests that still use
- * the old one fail.
+ * gave them out, so it is never opened again after it was lost.  A new one takes
+ * its place in sshfs.conns, and requests that still use the old one fail.  Without
+ * -o reconnect too: sshfs then ends itself, but still has to clean up, and macOS
+ * doesn't unmount while a file is open.
  */
 struct conn {
 	pthread_mutex_t lock_write;
@@ -1690,7 +1691,7 @@ static void *process_requests(void *data_)
 	close_conn(conn);
 	g_hash_table_foreach_remove(sshfs.reqtab, (GHRFunc) clean_req, conn);
 	conn->lost = 1;
-	if (sshfs.reconnect && !sshfs.passive) {
+	if (!sshfs.passive && (!sshfs.password_stdin || sshfs.password)) {
 		/* It isn't freed, because somebody may still be about to use
 		   it.  prev also tells get_conn() that this is a replacement. */
 		next = new_conn();
