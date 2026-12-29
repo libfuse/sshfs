@@ -1117,6 +1117,13 @@ def forward(src, dst, name):
             end = 33 + struct.unpack(">I", body[29:33])[0]
             body = body[:29] + struct.pack(">I", 8) + b"/nowhere" + body[end:]
             head = struct.pack(">I", len(body))
+        # Make every RENAME onto "/", which fails the way a rename to another
+        # file system of the server does
+        refuse = os.path.join({hold_dir!r}, "refuse_rename")
+        if name == "request" and body[0] == 18 and os.path.exists(refuse):
+            end = 9 + struct.unpack(">I", body[5:9])[0]
+            body = body[:end] + struct.pack(">I", 1) + b"/"
+            head = struct.pack(">I", len(body))
         dst.write(head + body)
         dst.flush()
 
@@ -1212,6 +1219,18 @@ def test_symlink_setattr_with_refused_lsetstat(tmpdir, capfd):
         # and a link is left alone, without an error
         os.utime(pjoin(mnt_dir, "link"), (2000000,) * 2, follow_symlinks=False)
         assert os.stat(target).st_mtime == 1000000
+
+
+def test_renamexdev_new_name(tmpdir, capfd):
+    options = ["workaround=renamexdev"]
+    with _holding_mount(tmpdir, capfd, options) as (mnt_dir, src_dir, hold_dir):
+        Path(src_dir, "old").write_bytes(b"data")
+        hold_dir.join("refuse_rename").ensure()
+
+        # mv is told to copy, also where the target does not exist yet
+        subprocess.check_call(["mv", pjoin(mnt_dir, "old"), pjoin(mnt_dir, "new")])
+        assert Path(src_dir, "new").read_bytes() == b"data"
+        assert not Path(src_dir, "old").exists()
 
 
 def _start_held_listing(mnt_dir, hold_dir):
