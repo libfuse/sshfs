@@ -104,17 +104,7 @@ jobs:
 
       # A missing FUSE prerequisite makes the mount tests skip, not fail.
       - name: Check no tests were skipped
-        run: |
-          python3 - build/test-results.xml <<'EOF'
-          import sys
-          import xml.etree.ElementTree as ET
-          root = ET.parse(sys.argv[1]).getroot()
-          suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
-          skipped = sum(int(s.get("skipped", 0)) for s in suites)
-          if skipped:
-              print(f"::error::{skipped} test(s) were skipped")
-              sys.exit(1)
-          EOF
+        run: python3 test/check_junit.py build/test-results.xml
 
       - name: Upload test results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
