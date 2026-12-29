@@ -1236,6 +1236,59 @@ def test_read_of_growing_file(tmpdir, capfd, direct_io):
                 assert hold_dir.join("read_faults.log").read().split() == ["0"]
 
 
+def test_listing_after_connection_loss(tmpdir, capfd):
+    """An old directory handle must not see EOF from a different directory."""
+    options = ["reconnect", "max_conns=1", "dir_cache=no", "direct_io"]
+    with _holding_mount(tmpdir, capfd, options) as (mnt, src, hold):
+        Path(src, "old").mkdir()
+        Path(src, "empty").mkdir()
+        Path(src, "old", "wanted").touch()
+        Path(src, "f").write_bytes(b"x")
+        dirs = []
+        fd = None
+        try:
+            dirs.append(os.open(pjoin(mnt, "old"), os.O_RDONLY))
+            fd = os.open(pjoin(mnt, "f"), os.O_RDONLY)
+            drop = hold.join("request5.drop")
+            drop.ensure()
+            with suppress(OSError):
+                os.read(fd, 1)
+            drop.remove()
+            dirs.append(os.open(pjoin(mnt, "empty"), os.O_RDONLY))
+            assert os.listdir(dirs[1]) == []
+            try:
+                names = os.listdir(dirs[0])
+            except OSError:
+                pass
+            else:
+                assert names == ["wanted"]
+        finally:
+            for opened in dirs + ([fd] if fd is not None else []):
+                with suppress(OSError):
+                    os.close(opened)
+
+
+def test_reopen_after_lost_connection(tmpdir, capfd):
+    """A file that is still open must not tie its name to a lost connection"""
+    options = ["reconnect", "max_conns=3"]
+    with _holding_mount(tmpdir, capfd, options) as (mnt_dir, src_dir, hold_dir):
+        path = pjoin(mnt_dir, "f")
+        Path(src_dir, "f").write_bytes(b"x")
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            drop = hold_dir.join("request5.drop")  # disconnect on READ
+            drop.ensure()
+            with pytest.raises(OSError):
+                os.read(fd, 1)
+            drop.remove()
+            os.chmod(path, 0o600)  # by name
+            with open(path, "rb") as fh:  # and a second time
+                assert fh.read() == b"x"
+        finally:
+            with suppress(OSError):
+                os.close(fd)
+
+
 def test_prefer_connected(tmpdir, capfd):
     """An idle connection with a file open beats reconnecting a lost one."""
     with _holding_mount(tmpdir, capfd, ["reconnect", "direct_io"]) as (mnt, src, hold):
