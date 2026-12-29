@@ -2930,8 +2930,9 @@ static int sshfs_rename(const char *from, const char *to, unsigned int flags)
 			}
 		}
 	}
-	/* EXDEV would make mv fall back to copying over the target */
-	if (err == -EPERM && sshfs.renamexdev_workaround && !noreplace)
+	/* EXDEV makes mv copy.  It doesn't say whether the target exists, so mv
+	   looks at that again first. */
+	if (err == -EPERM && sshfs.renamexdev_workaround)
 		err = -EXDEV;
 
 	if (!err && sshfs.max_conns > 1) {
