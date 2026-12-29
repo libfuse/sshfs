@@ -94,6 +94,10 @@ jobs:
           cd build
           python3 -m pytest test/ --timeout=300 --maxfail=99 --junitxml=test-results.xml
 
+      - name: Check no tests were skipped
+        if: matrix.run_tests
+        run: python3 test/check_junit.py build/test-results.xml
+
       - name: Upload test results
         if: matrix.run_tests && always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
