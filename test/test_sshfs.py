@@ -1214,6 +1214,34 @@ def test_symlink_setattr_with_refused_lsetstat(tmpdir, capfd):
         assert os.stat(target).st_mtime == 1000000
 
 
+def test_symlink_atime_without_lsetstat(tmpdir, capfd):
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+    server = f"sftp_server={_find_sftp_server()} -P lsetstat"
+    mount_process, mnt_dir, src_dir = _mount_sshfs(tmpdir, [server])
+    try:
+        target = pjoin(src_dir, "target")
+        with open(target, "wb"):
+            pass
+        os.utime(target, (2000000, 2000000))
+        os.symlink("target", pjoin(src_dir, "link"))
+        os.utime(pjoin(src_dir, "link"), (1000000,) * 2, follow_symlinks=False)
+
+        # Setting only the link's atime must leave both target times alone.
+        # Not with touch, the one in Ubuntu 26.04 always sets both itself.
+        libc = ctypes.CDLL(None, use_errno=True)
+        # UTIME_NOW, UTIME_OMIT; AT_FDCWD, AT_SYMLINK_NOFOLLOW
+        times = (ctypes.c_long * 4)(0, (1 << 30) - 1, 0, (1 << 30) - 2)
+        link = os.fsencode(pjoin(mnt_dir, "link"))
+        assert libc.utimensat(-100, link, times, 0x100) == 0
+        st = os.stat(target)
+        assert (st.st_atime, st.st_mtime) == (2000000, 2000000)
+    except BaseException:
+        cleanup(mount_process, mnt_dir)
+        raise
+    else:
+        umount(mount_process, mnt_dir)
+
+
 def _start_held_listing(mnt_dir, hold_dir):
     """List mnt_dir in a thread, return once the server's reply is held"""
     hold = Hold(hold_dir, "reply104")  # SSH_FXP_NAME

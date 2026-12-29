@@ -3175,6 +3175,10 @@ static int sshfs_utimens(const char *path, const struct timespec tv[2],
 		err = sshfs_getattr(path, &cur, fi);
 		if (err)
 			return err;
+		/* Without lsetstat, the link's other time would go to its target */
+		if (!sf && S_ISLNK(cur.st_mode) &&
+		    !g_atomic_int_get(&sshfs.ext_lsetstat))
+			return 0;
 	}
 	asec = utimens_resolve(&tv[0], cur.st_atime, now);
 	msec = utimens_resolve(&tv[1], cur.st_mtime, now);
