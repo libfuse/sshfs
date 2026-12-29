@@ -217,15 +217,24 @@
    static char sshfs_program_path[PATH_MAX] = { 0 };
 #endif /* __APPLE__ */
 
+/*
+ * One connection to the server.  Handles are only valid on the connection that
+ * gave them out, so it is never opened again after it was lost.  A new one takes
+ * its place in sshfs.conns, and requests that still use the old one fail.  Without
+ * -o reconnect too: sshfs then ends itself, but still has to clean up, and macOS
+ * doesn't unmount while a file is open.
+ */
 struct conn {
 	pthread_mutex_t lock_write;
 	int processing_thread_started;
 	int rfd;
 	int wfd;
-	int connver;
+	int broken;	/* can't be written to any more, soon to be lost */
+	int lost;
 	int req_count;
 	int dir_count;
 	int file_count;
+	struct conn *prev;	/* the lost one that this one replaced */
 };
 
 struct buffer {
@@ -323,7 +332,6 @@ struct sshfs_file {
 	int is_seq;
 	struct conn *conn;
 	struct conntab_entry *ce;
-	int connver;
 	int modifver;
 	off_t size;	/* when opened */
 };
@@ -380,10 +388,9 @@ struct sshfs {
 	unsigned int randseed;
 	int max_conns;
 	char *vsock;
-	struct conn *conns;
+	struct conn **conns;
 	int ptyfd;
 	int ptypassivefd;
-	int connvers;
 	int server_version;
 	unsigned remote_uid;
 	unsigned local_uid;
@@ -1107,17 +1114,17 @@ static struct conn* get_conn(const struct sshfs_file *sf,
 	struct conntab_entry *ce;
 	int i;
 
-	if (sshfs.max_conns == 1)
-		return &sshfs.conns[0];
-
 	if (sf != NULL)
 		return sf->conn;
+
+	if (sshfs.max_conns == 1)
+		return g_atomic_pointer_get(&sshfs.conns[0]);
 
 	if (path != NULL) {
 		pthread_mutex_lock(&sshfs.lock);
 		ce = g_hash_table_lookup(sshfs.conntab, path);
 
-		if (ce != NULL) {
+		if (ce != NULL && !ce->conn->lost) {
 			struct conn *conn = ce->conn;
 			pthread_mutex_unlock(&sshfs.lock);
 			return conn;
@@ -1125,19 +1132,25 @@ static struct conn* get_conn(const struct sshfs_file *sf,
 		pthread_mutex_unlock(&sshfs.lock);
 	}
 
-	int best_index = 0;
+	struct conn *best = NULL;
 	uint64_t best_score = ~0ULL; /* smaller is better */
 	for (i = 0; i < sshfs.max_conns; i++) {
-		uint64_t score = ((uint64_t) sshfs.conns[i].req_count << 43) +
-				 ((uint64_t) sshfs.conns[i].dir_count << 22) +
-				 ((uint64_t) sshfs.conns[i].file_count << 1) +
-				 (uint64_t) (sshfs.conns[i].rfd >= 0 ? 0 : 1);
+		struct conn *conn = g_atomic_pointer_get(&sshfs.conns[i]);
+		/* Logging in again may be slow or fail, so don't try that for
+		   a lost connection while another one is idle. */
+		uint64_t unconnected = conn->prev ? 1ULL << 43 : 1;
+		uint64_t score = ((uint64_t) conn->req_count << 43) +
+				 ((uint64_t) conn->dir_count << 22) +
+				 ((uint64_t) conn->file_count << 1) +
+				 (conn->rfd >= 0 ? 0 : unconnected);
+		if (g_atomic_int_get(&conn->broken))
+			score |= 1ULL << 63;
 		if (score < best_score) {
-			best_index = i;
+			best = conn;
 			best_score = score;
 		}
 	}
-	return &sshfs.conns[best_index];
+	return best;
 }
 
 static int pty_master(char **name)
@@ -1385,15 +1398,30 @@ static int connect_vsock(struct conn *conn, char *vsock)
 static int do_write(struct conn *conn, struct iovec *iov, size_t count)
 {
 	int res;
+	int sent = 0;
 	while (count) {
 		res = writev(conn->wfd, iov, count);
-		if (res == -1) {
-			perror("write");
-			return -1;
-		} else if (res == 0) {
-			fprintf(stderr, "zero write\n");
+		if (res <= 0) {
+			/* No other packet may follow an incomplete one.  But a
+			   signal or a lack of memory before the first byte
+			   does no harm. */
+			int broken = sent || res == 0 ||
+				     (errno != EINTR && errno != ENOBUFS &&
+				      errno != ENOMEM);
+
+			if (res == -1)
+				perror("write");
+			else
+				fprintf(stderr, "zero write\n");
+			if (broken && !sshfs.passive) {
+				g_atomic_int_set(&conn->broken, 1);
+				/* The server closes in turn, and the thread that
+				   reads the replies cleans up. */
+				shutdown(conn->wfd, SHUT_WR);
+			}
 			return -1;
 		}
+		sent = 1;
 		do {
 			if ((unsigned) res < iov->iov_len) {
 				iov->iov_len -= res;
@@ -1451,7 +1479,8 @@ static int sftp_send_iov(struct conn *conn, uint8_t type, uint32_t id,
 	for (i = 0; i < count; i++)
 		iovout[nout++] = iov[i];
 	pthread_mutex_lock(&conn->lock_write);
-	res = do_write(conn, iovout, nout);
+	res = conn->wfd == -1 || g_atomic_int_get(&conn->broken) ? -1 :
+	      do_write(conn, iovout, nout);
 	pthread_mutex_unlock(&conn->lock_write);
 	buf_free(&buf);
 	return res;
@@ -1631,13 +1660,32 @@ static int process_one_request(struct conn *conn)
 	return 0;
 }
 
+static struct conn *new_conn(void)
+{
+	struct conn *conn = g_new0(struct conn, 1);
+
+	pthread_mutex_init(&conn->lock_write, NULL);
+	conn->rfd = -1;
+	conn->wfd = -1;
+	return conn;
+}
+
 static void close_conn(struct conn *conn)
 {
+	/* A write must not end up in whatever gets the descriptor next, so wake up
+	   a thread that is writing and wait for it.  That could take forever for
+	   a pipe with -o passive, but then there is no next connection. */
+	if (!sshfs.passive) {
+		shutdown(conn->wfd, SHUT_RDWR);
+		pthread_mutex_lock(&conn->lock_write);
+	}
 	close(conn->rfd);
 	if (conn->rfd != conn->wfd)
 		close(conn->wfd);
 	conn->rfd = -1;
 	conn->wfd = -1;
+	if (!sshfs.passive)
+		pthread_mutex_unlock(&conn->lock_write);
 	if (sshfs.ptyfd != -1) {
 		close(sshfs.ptyfd);
 		sshfs.ptyfd = -1;
@@ -1652,6 +1700,8 @@ static void *process_requests(void *data_)
 {
 	(void) data_;
 	struct conn *conn = data_;
+	struct conn *next;
+	int i;
 
 	while (1) {
 		if (process_one_request(conn) == -1)
@@ -1659,10 +1709,19 @@ static void *process_requests(void *data_)
 	}
 
 	pthread_mutex_lock(&sshfs.lock);
-	conn->processing_thread_started = 0;
 	close_conn(conn);
 	g_hash_table_foreach_remove(sshfs.reqtab, (GHRFunc) clean_req, conn);
-	conn->connver = ++sshfs.connvers;
+	conn->lost = 1;
+	if (!sshfs.passive && (!sshfs.password_stdin || sshfs.password)) {
+		/* It isn't freed, because somebody may still be about to use
+		   it.  prev also tells get_conn() that this is a replacement. */
+		next = new_conn();
+		next->prev = conn;
+		for (i = 0; i < sshfs.max_conns; i++) {
+			if (sshfs.conns[i] == conn)
+				g_atomic_pointer_set(&sshfs.conns[i], next);
+		}
+	}
 	sshfs.outstanding_len = 0;
 	pthread_cond_broadcast(&sshfs.outstanding_cond);
 	pthread_mutex_unlock(&sshfs.lock);
@@ -1959,10 +2018,13 @@ static int connect_remote(struct conn *conn)
 	if (!err)
 		err = sftp_init(conn);
 
-	if (err)
+	if (err) {
 		close_conn(conn);
-	else
+		/* it isn't lost, the next login uses it again */
+		g_atomic_int_set(&conn->broken, 0);
+	} else {
 		sshfs.num_connect++;
+	}
 
 	return err;
 }
@@ -1973,6 +2035,9 @@ static int start_processing_thread(struct conn *conn)
 	pthread_t thread_id;
 	sigset_t oldset;
 	sigset_t newset;
+
+	if (conn->lost)
+		return -EIO;
 
 	if (conn->processing_thread_started)
 		return 0;
@@ -2019,7 +2084,7 @@ static void *sshfs_init(struct fuse_conn_info *conn,
 	conn->capable |= FUSE_CAP_EXPORT_SUPPORT;
 
 	if (!sshfs.delay_connect)
-		start_processing_thread(&sshfs.conns[0]);
+		start_processing_thread(sshfs.conns[0]);
 
 	// SFTP only supports 1-second time resolution
 	conn->time_gran = 1000000000;
@@ -2373,7 +2438,8 @@ static int sftp_readdir_async(struct conn *conn, struct buffer *handle,
 			tmperr = sftp_readdir_send(conn, &req, handle);
 
 			if (tmperr && !done) {
-				err = tmperr;
+				err = sftp_request_wait(req, SSH_FXP_READDIR,
+							SSH_FXP_NAME, &name);
 				done = 1;
 				break;
 			}
@@ -2415,7 +2481,6 @@ static int sftp_readdir_async(struct conn *conn, struct buffer *handle,
 			}
 			if (!done) {
 				err = buf_get_entries(&name, entries);
-				buf_free(&name);
 
 				/* increase number of outstanding requests */
 				if (max < READDIR_MAX)
@@ -2424,6 +2489,8 @@ static int sftp_readdir_async(struct conn *conn, struct buffer *handle,
 				if (err)
 					done = 1;
 			}
+			if (!tmperr)
+				buf_free(&name);
 		}
 	}
 	assert(list == NULL);
@@ -2529,6 +2596,13 @@ static int sshfs_reopen_dir(struct dir_handle *handle, const char *path)
 		buf_clear(&handle->buf);
 		handle->has_handle = 0;
 	}
+	pthread_mutex_lock(&sshfs.lock);
+	if (handle->conn->lost) {
+		handle->conn->dir_count--;
+		handle->conn = get_conn(NULL, NULL);
+		handle->conn->dir_count++;
+	}
+	pthread_mutex_unlock(&sshfs.lock);
 	invalidate_pending_writes();
 	buf_init(&buf, 0);
 	buf_add_path(&buf, path);
@@ -2852,7 +2926,7 @@ static inline int sshfs_file_is_conn(struct sshfs_file *sf)
 	int ret;
 
 	pthread_mutex_lock(&sshfs.lock);
-	ret = (sf->connver == sf->conn->connver);
+	ret = !sf->conn->lost;
 	pthread_mutex_unlock(&sshfs.lock);
 
 	return ret;
@@ -3129,19 +3203,19 @@ static int sshfs_open_common(const char *path, mode_t mode,
 		ce = g_hash_table_lookup(sshfs.conntab, path);
 		if (!ce) {
 			ce = g_new0(struct conntab_entry, 1);
-			ce->conn = get_conn(NULL, NULL);
 			g_hash_table_insert(sshfs.conntab, g_strdup(path), ce);
 		}
+		if (ce->conn == NULL || ce->conn->lost)
+			ce->conn = get_conn(NULL, NULL);
 		sf->conn = ce->conn;
 		sf->ce = ce;
 		ce->refcount++;
 		sf->conn->file_count++;
 		assert(sf->conn->file_count > 0);
 	} else {
-		sf->conn = &sshfs.conns[0];
+		sf->conn = sshfs.conns[0];
 		sf->ce = NULL;
 	}
-	sf->connver = sf->conn->connver;
 	pthread_mutex_unlock(&sshfs.lock);
 	buf_init(&buf, 0);
 	buf_add_path(&buf, path);
@@ -3955,13 +4029,9 @@ static int sshfs_truncate_workaround(const char *path, off_t size,
 
 static int processing_init(void)
 {
-	int i;
-
 	signal(SIGPIPE, SIG_IGN);
 
 	pthread_mutex_init(&sshfs.lock, NULL);
-	for (i = 0; i < sshfs.max_conns; i++)
-		pthread_mutex_init(&sshfs.conns[i].lock_write, NULL);
 	pthread_cond_init(&sshfs.outstanding_cond, NULL);
 	sshfs.reqtab = g_hash_table_new(NULL, NULL);
 	if (!sshfs.reqtab) {
@@ -4412,11 +4482,11 @@ static int ssh_connect(void)
 		return -1;
 
 	if (!sshfs.delay_connect) {
-		if (connect_remote(&sshfs.conns[0]) == -1)
+		if (connect_remote(sshfs.conns[0]) == -1)
 			return -1;
 
 		if (!sshfs.no_check_root &&
-		    sftp_check_root(&sshfs.conns[0], sshfs.base_path) != 0)
+		    sftp_check_root(sshfs.conns[0], sshfs.base_path) != 0)
 			return -1;
 
 	}
@@ -4766,11 +4836,9 @@ int main(int argc, char *argv[])
 		exit(1);
 	}
 
-	sshfs.conns = g_new0(struct conn, sshfs.max_conns);
-	for (i = 0; i < sshfs.max_conns; i++) {
-		sshfs.conns[i].rfd = -1;
-		sshfs.conns[i].wfd = -1;
-	}
+	sshfs.conns = g_new(struct conn *, sshfs.max_conns);
+	for (i = 0; i < sshfs.max_conns; i++)
+		sshfs.conns[i] = new_conn();
 
 	fsname = g_strdup(sshfs.host);
 	sshfs.base_path = g_strdup(find_base_path());

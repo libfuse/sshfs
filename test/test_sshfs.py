@@ -19,9 +19,11 @@ import filecmp
 import errno
 import grp
 import pwd
+import signal
 from concurrent.futures import ThreadPoolExecutor
 from tempfile import NamedTemporaryFile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from pathlib import Path
 from util import (
     wait_for_mount,
     umount,
@@ -1072,6 +1074,7 @@ def test_symlink_setattr_with_lsetstat(tmpdir, capfd):
 # Passes everything between sshfs and sftp-server, but holds back requests of a
 # type while a file "request<type>" exists in the hold directory, and replies
 # while "reply<type>" does.  A file with ".held" appended shows that there is one.
+# A request of a type with a "request<type>.drop" file cuts the connection.
 HOLDING_SERVER = """#!{python}
 import os, struct, subprocess, sys, time
 
@@ -1082,6 +1085,8 @@ def forward(src, dst, name):
             break
         body = src.read(struct.unpack(">I", head)[0])
         hold = os.path.join({hold_dir!r}, name + str(body[0]))
+        if name == "request" and os.path.exists(hold + ".drop"):
+            break
         if os.path.exists(hold):
             open(hold + ".held", "w").close()
             deadline = time.time() + 30
@@ -1176,6 +1181,10 @@ def _holding_mount(tmpdir, capfd, options=()):
     )
     try:
         yield mnt_dir, src_dir, hold_dir
+        # Unmounting drops a RELEASE that sshfs hasn't read yet. It has read
+        # them all once it answers a later request, even with an error.
+        with suppress(OSError):
+            os.statvfs(mnt_dir)
     except Exception:
         shutil.rmtree(str(hold_dir))
         cleanup(mount_process, mnt_dir)
@@ -1369,6 +1378,179 @@ def test_read_of_growing_file(tmpdir, capfd, direct_io):
                 assert hold_dir.join("read_faults.log").read().split() == ["0"]
 
 
+def test_listing_after_connection_loss(tmpdir, capfd):
+    """An old directory handle must not see EOF from a different directory."""
+    options = ["reconnect", "max_conns=1", "dir_cache=no", "direct_io"]
+    with _holding_mount(tmpdir, capfd, options) as (mnt, src, hold):
+        Path(src, "old").mkdir()
+        Path(src, "empty").mkdir()
+        Path(src, "old", "wanted").touch()
+        Path(src, "f").write_bytes(b"x")
+        dirs = []
+        fd = None
+        try:
+            dirs.append(os.open(pjoin(mnt, "old"), os.O_RDONLY))
+            fd = os.open(pjoin(mnt, "f"), os.O_RDONLY)
+            drop = hold.join("request5.drop")
+            drop.ensure()
+            with suppress(OSError):
+                os.read(fd, 1)
+            drop.remove()
+            dirs.append(os.open(pjoin(mnt, "empty"), os.O_RDONLY))
+            assert os.listdir(dirs[1]) == []
+            try:
+                names = os.listdir(dirs[0])
+            except OSError:
+                pass
+            else:
+                assert names == ["wanted"]
+        finally:
+            for opened in dirs + ([fd] if fd is not None else []):
+                with suppress(OSError):
+                    os.close(opened)
+
+
+def test_reopen_after_lost_connection(tmpdir, capfd):
+    """A file that is still open must not tie its name to a lost connection"""
+    options = ["reconnect", "max_conns=3"]
+    with _holding_mount(tmpdir, capfd, options) as (mnt_dir, src_dir, hold_dir):
+        path = pjoin(mnt_dir, "f")
+        Path(src_dir, "f").write_bytes(b"x")
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            drop = hold_dir.join("request5.drop")  # disconnect on READ
+            drop.ensure()
+            with pytest.raises(OSError):
+                os.read(fd, 1)
+            drop.remove()
+            os.chmod(path, 0o600)  # by name
+            with open(path, "rb") as fh:  # and a second time
+                assert fh.read() == b"x"
+        finally:
+            with suppress(OSError):
+                os.close(fd)
+
+
+def test_prefer_connected(tmpdir, capfd):
+    """An idle connection with a file open beats reconnecting a lost one."""
+    with _holding_mount(tmpdir, capfd, ["reconnect", "direct_io"]) as (mnt, src, hold):
+        Path(src, "lost").write_bytes(b"x")
+        with open(pjoin(mnt, "live"), "wb"):
+            fd = os.open(pjoin(mnt, "lost"), os.O_RDONLY)  # other connection
+            try:
+                hold.join("request1.drop").ensure()  # refuse new SFTP sessions
+                hold.join("request5.drop").ensure()  # disconnect on READ
+                with pytest.raises(OSError) as exc:
+                    os.read(fd, 1)
+                assert exc.value.errno == errno.EIO
+                os.mkdir(pjoin(mnt, "new"))
+            finally:
+                with suppress(OSError):
+                    os.close(fd)
+
+
+def test_open_during_reconnect(tmpdir, capfd):
+    """Files and directories from before must not affect files opened after it
+
+    The server gives out the same handles again on the new connection.
+    """
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+    pid_file = tmpdir.join("pid")
+    script = tmpdir.join("sftp_server")
+    script.write(f"#!/bin/sh\necho $$ > '{pid_file}'\nexec {_find_sftp_server()}\n")
+    script.chmod(0o755)
+    mount_process, mnt_dir, src_dir = _mount_sshfs(
+        tmpdir, ["reconnect", "dir_cache=no", f"sftp_server={script}"]
+    )
+    dirs = []
+    files = []
+    new = []
+    try:
+        try:
+            for i in range(3):
+                os.mkdir(pjoin(src_dir, f"dir{i}"))
+                Path(src_dir, f"dir{i}", "entry").touch()
+                Path(src_dir, f"old{i}").write_bytes(b"old")
+                dirs.append(os.open(pjoin(mnt_dir, f"dir{i}"), os.O_RDONLY))
+                assert os.listdir(dirs[i]) == ["entry"]
+                files.append(os.open(pjoin(mnt_dir, f"old{i}"), os.O_RDWR))
+
+            os.kill(int(pid_file.read()), signal.SIGKILL)
+
+            def is_connected(mnt_dir):
+                with suppress(OSError):
+                    return Path(mnt_dir, "connected").write_bytes(b"") == 0
+
+            wait_for_mount(mount_process, mnt_dir, is_connected)
+            for i in range(8):
+                new.append(open(pjoin(mnt_dir, f"new{i}"), "wb", buffering=0))
+                new[i].write(b"first ")
+
+            Path(src_dir, "dir0", "later").touch()
+            assert sorted(os.listdir(dirs[0])) == ["entry", "later"]
+            while dirs:
+                os.close(dirs.pop())
+            for fd in files:
+                for call, *args in (
+                    (os.pwrite, b"wrong", 0),
+                    (os.pread, 100, 0),
+                    (os.ftruncate, 1),
+                    (os.fsync,),
+                ):
+                    with pytest.raises(OSError):
+                        call(fd, *args)
+            while files:
+                with suppress(OSError):
+                    os.close(files.pop())
+
+            for fh in new:
+                fh.write(b"second")
+                fh.close()
+                path = Path(src_dir, os.path.basename(fh.name))
+                assert path.read_bytes() == b"first second"
+        finally:
+            for fd in dirs + files:
+                with suppress(OSError):
+                    os.close(fd)
+            for fh in new:
+                with suppress(OSError):
+                    fh.close()
+    except Exception:
+        cleanup(mount_process, mnt_dir)
+        raise
+    else:
+        umount(mount_process, mnt_dir)
+
+
+def test_readdir_reply_leak(tmp_path, monkeypatch):
+    """A failed listing must free the replies that are there (LeakSanitizer)"""
+    helper = tmp_path / "fake-ssh"
+    # answers the second READDIR request first, then fails the first one
+    helper.write_text(
+        FAKE_SSH.replace(
+            "    else:\n",
+            """    elif pkt[0] == 11:  # OPENDIR
+        ids = []
+        send(102, pkt[1:5] + struct.pack(">I", 1) + b"d")
+    elif pkt[0] == 12:  # READDIR
+        ids.append(pkt[1:5])
+        if len(ids) == 2:
+            name = struct.pack(">I", 1) + b"f"
+            send(104, ids[1] + struct.pack(">I", 1) + name + name + bytes(4))
+            send(101, ids[0] + struct.pack(">III", 4, 0, 0))
+    else:
+""",
+        )
+    )
+    helper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    mnt = tmp_path / "mnt"
+    mnt.mkdir()
+    with _sshfs_mount("/", str(mnt), ["ssh_command=fake-ssh", "dir_cache=no"]):
+        with pytest.raises(PermissionError):
+            os.listdir(mnt)
+
+
 def test_direct_io(tmpdir, capfd):
     capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
     mount_process, mnt_dir, src_dir = _mount_sshfs(tmpdir, ["direct_io"])
@@ -1410,6 +1592,8 @@ def _sshfs_mount(src_dir, mnt_dir, extra_opts=None):
     try:
         wait_for_mount(mount_process, mnt_dir)
         yield mnt_dir
+        with suppress(OSError):
+            os.statvfs(mnt_dir)  # as in _holding_mount
     except Exception:
         cleanup(mount_process, mnt_dir)
         raise
