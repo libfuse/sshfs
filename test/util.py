@@ -11,6 +11,36 @@ from contextlib import contextmanager
 basename = pjoin(os.path.dirname(__file__), "..")
 
 
+# Just enough of an SFTP server for sshfs to connect: version reply to INIT,
+# a directory for the LSTAT of the remote root, "unsupported" for the rest.
+FAKE_SSH = """#!/usr/bin/env python3
+import struct, sys
+
+def read(n):
+    data = b""
+    while len(data) < n:
+        chunk = sys.stdin.buffer.read(n - len(data))
+        if not chunk:
+            sys.exit(0)
+        data += chunk
+    return data
+
+def send(kind, payload):
+    sys.stdout.buffer.write(struct.pack(">IB", len(payload) + 1, kind) + payload)
+    sys.stdout.buffer.flush()
+
+while True:
+    (size,) = struct.unpack(">I", read(4))
+    pkt = read(size)
+    if pkt[0] == 1:    # INIT
+        send(2, struct.pack(">I", 3))
+    elif pkt[0] == 7:  # LSTAT
+        send(105, pkt[1:5] + struct.pack(">II", 4, 0o40755))
+    else:
+        send(101, pkt[1:5] + struct.pack(">I", 8) + struct.pack(">II", 0, 0))
+"""
+
+
 def os_create(name):
     os.close(os.open(name, os.O_CREAT | os.O_RDWR))
 

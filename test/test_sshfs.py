@@ -26,6 +26,7 @@ from util import (
     base_cmdline,
     basename,
     fuse_test_marker,
+    FAKE_SSH,
     safe_sleep,
     os_create,
     os_open,
@@ -1309,6 +1310,75 @@ def test_contain_symlinks(tmpdir, capfd) -> None:
         with pytest.raises(OSError) as exc_info:
             os.stat(pjoin(mnt_dir, "dotdot"))
         assert exc_info.value.errno == errno.EPERM
+
+
+@pytest.mark.parametrize("request_type, extra_opts", [
+    (7, []),                    # LSTAT
+    (17, ["follow_symlinks"]),  # STAT
+])
+def test_mount_one_stat(tmp_path, monkeypatch, request_type, extra_opts):
+    """An ordinary directory works if the server knows only LSTAT or STAT."""
+    helper = tmp_path / "fake-ssh"
+    helper.write_text(FAKE_SSH.replace("pkt[0] == 7:", f"pkt[0] == {request_type}:"))
+    helper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    mnt = tmp_path / "mnt"
+    mnt.mkdir()
+    opts = ["ssh_command=fake-ssh", "dir_cache=no", "idmap=none"]
+    with _sshfs_mount("/", str(mnt), opts + extra_opts):
+        assert stat.S_ISDIR(os.lstat(mnt).st_mode)
+
+
+@pytest.mark.parametrize("extra_opts", [[], ["follow_symlinks"]])
+def test_mount_symlink(tmpdir, capfd, extra_opts) -> None:
+    """The remote directory itself may be a symlink to a directory."""
+
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+    _check_ssh_localhost()
+
+    mnt_dir = str(tmpdir.mkdir("mnt"))
+    src_dir = str(tmpdir.mkdir("src"))
+    link = str(tmpdir.join("link"))
+    chain = str(tmpdir.join("chain"))
+    file_link = str(tmpdir.join("file_link"))
+    dangling = str(tmpdir.join("dangling"))
+
+    with open(pjoin(src_dir, "file"), "w") as f:
+        f.write("hello")
+    os.symlink("..", pjoin(src_dir, "dotdot"))
+    os.symlink("src", link)
+    os.symlink("link", chain)
+    os.symlink("src/file", file_link)
+    os.symlink("nowhere", dangling)
+
+    for path in (link, chain):
+        with _sshfs_mount(path, mnt_dir, extra_opts):
+            assert stat.S_ISDIR(os.lstat(mnt_dir).st_mode)
+            # Before the listing puts it into the cache
+            if not extra_opts:
+                assert stat.S_ISLNK(os.lstat(pjoin(mnt_dir, "dotdot")).st_mode)
+            assert sorted(os.listdir(mnt_dir)) == ["dotdot", "file"]
+            with open(pjoin(mnt_dir, "file")) as f:
+                assert f.read() == "hello"
+
+            # Only the root is followed, links below it are still contained
+            if not extra_opts:
+                with pytest.raises(OSError) as exc_info:
+                    os.readlink(pjoin(mnt_dir, "dotdot"))
+                assert exc_info.value.errno == errno.EPERM
+
+    # A symlink to anything but a directory is still refused
+    for path, message in (
+        (file_link, "file_link: Not a directory"),
+        (dangling, "dangling: No such file or directory"),
+    ):
+        cmdline = base_cmdline + [
+            pjoin(basename, "sshfs"), "-f", f"localhost:{path}", mnt_dir,
+        ]
+        for opt in extra_opts:
+            cmdline += ["-o", opt]
+        assert subprocess.run(cmdline, timeout=10).returncode != 0
+        assert message in capfd.readouterr().err
 
 
 def test_no_contain_symlinks(tmpdir, capfd) -> None:
