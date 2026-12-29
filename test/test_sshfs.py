@@ -1061,6 +1061,10 @@ def _holding_mount(tmpdir, capfd, options=()):
     )
     try:
         yield mnt_dir, src_dir, hold_dir
+        # Unmounting drops a RELEASE that sshfs hasn't read yet. It has read
+        # them all once it answers a later request, even with an error.
+        with suppress(OSError):
+            os.statvfs(mnt_dir)
     except Exception:
         shutil.rmtree(str(hold_dir))
         cleanup(mount_process, mnt_dir)
@@ -1450,6 +1454,8 @@ def _sshfs_mount(src_dir, mnt_dir, extra_opts=None):
     try:
         wait_for_mount(mount_process, mnt_dir)
         yield mnt_dir
+        with suppress(OSError):
+            os.statvfs(mnt_dir)  # as in _holding_mount
     except Exception:
         cleanup(mount_process, mnt_dir)
         raise
