@@ -228,6 +228,7 @@ struct conn {
 	int processing_thread_started;
 	int rfd;
 	int wfd;
+	int broken;	/* can't be written to any more, soon to be lost */
 	int lost;
 	int req_count;
 	int dir_count;
@@ -1140,6 +1141,8 @@ static struct conn* get_conn(const struct sshfs_file *sf,
 				 ((uint64_t) conn->dir_count << 22) +
 				 ((uint64_t) conn->file_count << 1) +
 				 (conn->rfd >= 0 ? 0 : unconnected);
+		if (g_atomic_int_get(&conn->broken))
+			score |= 1ULL << 63;
 		if (score < best_score) {
 			best = conn;
 			best_score = score;
@@ -1393,15 +1396,27 @@ static int connect_vsock(struct conn *conn, char *vsock)
 static int do_write(struct conn *conn, struct iovec *iov, size_t count)
 {
 	int res;
+	int sent = 0;
 	while (count) {
 		res = writev(conn->wfd, iov, count);
-		if (res == -1) {
-			perror("write");
-			return -1;
-		} else if (res == 0) {
-			fprintf(stderr, "zero write\n");
+		if (res <= 0) {
+			/* No other packet may follow an incomplete one.  But a
+			   signal before the first byte does no harm. */
+			int broken = res == 0 || errno != EINTR || sent;
+
+			if (res == -1)
+				perror("write");
+			else
+				fprintf(stderr, "zero write\n");
+			if (broken && !sshfs.passive) {
+				g_atomic_int_set(&conn->broken, 1);
+				/* The server closes in turn, and the thread that
+				   reads the replies cleans up. */
+				shutdown(conn->wfd, SHUT_WR);
+			}
 			return -1;
 		}
+		sent = 1;
 		do {
 			if ((unsigned) res < iov->iov_len) {
 				iov->iov_len -= res;
@@ -1459,7 +1474,8 @@ static int sftp_send_iov(struct conn *conn, uint8_t type, uint32_t id,
 	for (i = 0; i < count; i++)
 		iovout[nout++] = iov[i];
 	pthread_mutex_lock(&conn->lock_write);
-	res = conn->wfd == -1 ? -1 : do_write(conn, iovout, nout);
+	res = conn->wfd == -1 || g_atomic_int_get(&conn->broken) ? -1 :
+	      do_write(conn, iovout, nout);
 	pthread_mutex_unlock(&conn->lock_write);
 	buf_free(&buf);
 	return res;
@@ -1984,10 +2000,13 @@ static int connect_remote(struct conn *conn)
 	if (!err)
 		err = sftp_init(conn);
 
-	if (err)
+	if (err) {
 		close_conn(conn);
-	else
+		/* it isn't lost, the next login uses it again */
+		g_atomic_int_set(&conn->broken, 0);
+	} else {
 		sshfs.num_connect++;
+	}
 
 	return err;
 }
