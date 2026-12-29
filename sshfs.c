@@ -1401,8 +1401,11 @@ static int do_write(struct conn *conn, struct iovec *iov, size_t count)
 		res = writev(conn->wfd, iov, count);
 		if (res <= 0) {
 			/* No other packet may follow an incomplete one.  But a
-			   signal before the first byte does no harm. */
-			int broken = res == 0 || errno != EINTR || sent;
+			   signal or a lack of memory before the first byte
+			   does no harm. */
+			int broken = sent || res == 0 ||
+				     (errno != EINTR && errno != ENOBUFS &&
+				      errno != ENOMEM);
 
 			if (res == -1)
 				perror("write");
