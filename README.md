@@ -14,6 +14,11 @@ mkdir -p ~/mnt
 sshfs user@host:/remote/dir ~/mnt
 ```
 
+Symbolic links from the server are followed on your computer and can point at
+your local files. If you don't trust the server and everyone who can change its
+files, add `-o contain_symlinks` (in `/etc/fstab`, add `contain_symlinks` to the
+options). It is off by default, but SSHFS 3.7.6 and 3.7.7 had it on.
+
 SSHFS is maintained and has been in production use for many years.
 
 ## Installation
@@ -97,10 +102,10 @@ Next time, mount with `-o reconnect,ServerAliveInterval=15`. Reconnecting needs 
 login without a password prompt, such as a key. Files that were open have to be
 opened again, and data that was being written can be lost.
 
-**Symbolic links fail with "Operation not permitted".** SSHFS 3.7.6 and newer,
-and some patched older packages, block absolute links and may block links that
-contain `..`, because a malicious server could use them to point programs at
-your local files. If you trust the server and everyone who can create links
+**Symbolic links fail with "Operation not permitted".** SSHFS 3.7.6 and 3.7.7,
+and some patched older packages, block absolute links and links that contain
+`..`. Newer versions only block links with `-o contain_symlinks`, described
+[above](#sshfs). If you trust the server and everyone who can create links
 there, `-o no_contain_symlinks` allows all links.
 
 **The mount fails and the reason is unclear.** Check that `sftp user@host`

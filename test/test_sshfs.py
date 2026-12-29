@@ -133,9 +133,6 @@ def test_sshfs(
     # FUSE Cache
     cmdline += ["-o", "entry_timeout=0", "-o", "attr_timeout=0"]
 
-    # Disable containment so tst_symlink can test absolute targets
-    cmdline += ["-o", "no_contain_symlinks"]
-
     if multiconn:
         cmdline += ["-o", "max_conns=3"]
 
@@ -1582,8 +1579,11 @@ def test_direct_io(tmpdir, capfd):
 
 
 @contextmanager
-def _sshfs_mount(src_dir, mnt_dir, extra_opts=None):
-    """Mount src_dir via sshfs, yield, then unmount."""
+def _sshfs_mount(src_dir, mnt_dir, extra_opts=None, kill=False):
+    """Mount src_dir via sshfs, yield, then unmount.
+
+    With *kill*, sshfs is killed instead of exiting by itself.
+    """
     cmdline = base_cmdline + [
         pjoin(basename, "sshfs"), "-f",
         f"localhost:{src_dir}", mnt_dir,
@@ -1604,11 +1604,16 @@ def _sshfs_mount(src_dir, mnt_dir, extra_opts=None):
         cleanup(mount_process, mnt_dir)
         raise
     else:
-        umount(mount_process, mnt_dir)
+        if kill:
+            mount_process.kill()
+            mount_process.wait()
+            subprocess.check_call(["fusermount3", "-z", "-u", mnt_dir])
+        else:
+            umount(mount_process, mnt_dir)
 
 
 def test_contain_symlinks(tmpdir, capfd) -> None:
-    """Default containment: safe symlinks resolve, dangerous ones get EPERM."""
+    """Opt-in containment: safe symlinks resolve, dangerous ones get EPERM."""
 
     capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
     _check_ssh_localhost()
@@ -1627,7 +1632,7 @@ def test_contain_symlinks(tmpdir, capfd) -> None:
     os.symlink("sub/../../etc/passwd", pjoin(src_dir, "interleaved"))
     os.symlink("..", pjoin(src_dir, "bare_dotdot"))
 
-    with _sshfs_mount(src_dir, mnt_dir):
+    with _sshfs_mount(src_dir, mnt_dir, ["contain_symlinks"]):
         # Safe symlinks pass through and resolve
         assert os.readlink(pjoin(mnt_dir, "safe")) == "sub/target"
         assert os.readlink(pjoin(mnt_dir, "safe_dot")) == "./sub/target"
@@ -1703,11 +1708,9 @@ def test_mount_symlink(tmpdir, capfd, extra_opts) -> None:
             with open(pjoin(mnt_dir, "file")) as f:
                 assert f.read() == "hello"
 
-            # Only the root is followed, links below it are still contained
+            # Only the root is followed, links below it are still links
             if not extra_opts:
-                with pytest.raises(OSError) as exc_info:
-                    os.readlink(pjoin(mnt_dir, "dotdot"))
-                assert exc_info.value.errno == errno.EPERM
+                assert os.readlink(pjoin(mnt_dir, "dotdot")) == ".."
 
             # A change of the mount point is a change of the directory
             os.utime(mnt_dir, (1000000, 1000000))
@@ -1733,7 +1736,7 @@ def test_mount_symlink(tmpdir, capfd, extra_opts) -> None:
 
 
 def test_no_contain_symlinks(tmpdir, capfd) -> None:
-    """Opt-out: symlinks pass through and actually resolve."""
+    """Default and no_contain_symlinks: symlinks pass through and resolve."""
 
     capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
     _check_ssh_localhost()
@@ -1744,28 +1747,29 @@ def test_no_contain_symlinks(tmpdir, capfd) -> None:
     os.symlink("/etc/passwd", pjoin(src_dir, "abs_link"))
     os.symlink("../../../etc/passwd", pjoin(src_dir, "rel_escape"))
 
-    with _sshfs_mount(src_dir, mnt_dir, ["no_contain_symlinks"]):
-        assert os.readlink(pjoin(mnt_dir, "abs_link")) == "/etc/passwd"
-        assert os.readlink(pjoin(mnt_dir, "rel_escape")) == "../../../etc/passwd"
+    # Naming the default must not change it
+    for options in ([], ["no_contain_symlinks"]):
+        with _sshfs_mount(src_dir, mnt_dir, options):
+            assert os.readlink(pjoin(mnt_dir, "abs_link")) == "/etc/passwd"
+            assert os.readlink(pjoin(mnt_dir, "rel_escape")) == "../../../etc/passwd"
 
-        # Absolute symlink actually resolves (reads local /etc/passwd)
-        with open(pjoin(mnt_dir, "abs_link")) as f:
-            assert "root" in f.read()
+            # Absolute symlink actually resolves (reads local /etc/passwd)
+            with open(pjoin(mnt_dir, "abs_link")) as f:
+                assert "root" in f.read()
 
-        # Relative escape: kernel must traverse the link (not EPERM).
-        # Target won't exist on the test host, so we just assert that
-        # sshfs didn't block it - any errno other than EPERM proves
-        # containment is genuinely disabled.
-        with pytest.raises(OSError) as exc_info:
-            os.stat(pjoin(mnt_dir, "rel_escape"))
-        assert exc_info.value.errno != errno.EPERM
+            # Relative escape: kernel must traverse the link (not EPERM).
+            # Target won't exist on the test host, so we just assert that
+            # sshfs didn't block it - any errno other than EPERM proves
+            # containment is genuinely disabled.
+            with pytest.raises(OSError) as exc_info:
+                os.stat(pjoin(mnt_dir, "rel_escape"))
+            assert exc_info.value.errno != errno.EPERM
 
 
 def test_transform_with_contain(tmpdir, capfd) -> None:
-    """transform_symlinks + default containment: transformed ../x is rejected."""
+    """transform_symlinks with and without contain_symlinks."""
 
     capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
-    capfd.register_output(r"^warning: transform_symlinks.+", count=0)
     _check_ssh_localhost()
 
     mnt_dir = str(tmpdir.mkdir("mnt"))
@@ -1779,26 +1783,174 @@ def test_transform_with_contain(tmpdir, capfd) -> None:
     # Absolute in-base but sibling: transform rewrites to "../other/file"
     os.makedirs(pjoin(src_dir, "sub"))
     os.symlink(pjoin(src_dir, "other", "file"), pjoin(src_dir, "sub", "sibling"))
+    # Absolute and outside: transform leaves it alone
+    os.symlink("/etc/passwd", pjoin(src_dir, "sub", "outside"))
+    # Starts inside, but leads out again
+    os.symlink(pjoin(src_dir, "other", "..", "..", "secret"),
+               pjoin(src_dir, "sub", "escape"))
 
-    with _sshfs_mount(src_dir, mnt_dir, ["transform_symlinks"]):
+    with _sshfs_mount(src_dir, mnt_dir,
+                      ["transform_symlinks", "contain_symlinks"]):
         # Direct child: transform produces "other/file" - no .., passes
         link = os.readlink(pjoin(mnt_dir, "inbase"))
         assert ".." not in link.split("/")
         with open(pjoin(mnt_dir, "inbase")) as f:
             assert f.read() == "data"
 
-        # Sibling: transform produces "../other/file" - has .., EPERM
-        with pytest.raises(OSError) as exc_info:
-            os.readlink(pjoin(mnt_dir, "sub", "sibling"))
-        assert exc_info.value.errno == errno.EPERM
-
-    # Same setup with no_contain_symlinks: sibling works
-    with _sshfs_mount(src_dir, mnt_dir,
-                      ["transform_symlinks", "no_contain_symlinks"]):
-        link = os.readlink(pjoin(mnt_dir, "sub", "sibling"))
-        assert ".." in link
+        # Sibling: transform produces "../other/file", which stays inside
+        assert os.readlink(pjoin(mnt_dir, "sub", "sibling")) == "../other/file"
         with open(pjoin(mnt_dir, "sub", "sibling")) as f:
             assert f.read() == "data"
+
+        for name in ("outside", "escape"):
+            with pytest.raises(OSError) as exc_info:
+                os.readlink(pjoin(mnt_dir, "sub", name))
+            assert exc_info.value.errno == errno.EPERM
+
+    # Naming the default must not change it
+    for options in ([], ["no_contain_symlinks"]):
+        with _sshfs_mount(src_dir, mnt_dir, ["transform_symlinks", *options]):
+            assert os.readlink(pjoin(mnt_dir, "sub", "sibling")) == "../other/file"
+            assert os.readlink(pjoin(mnt_dir, "sub", "outside")) == "/etc/passwd"
+
+
+def test_contain_symlinks_dotdot(tmpdir, capfd) -> None:
+    """A leading .. is allowed up to the mount root, any other .. is not."""
+
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+    _check_ssh_localhost()
+
+    mnt_dir = str(tmpdir.mkdir("mnt"))
+    src_dir = str(tmpdir.mkdir("src"))
+
+    os.makedirs(pjoin(src_dir, "foo"))
+    os.makedirs(pjoin(src_dir, "sub", "deep"))
+    with open(pjoin(src_dir, "foo", "file"), "w") as f:
+        f.write("hello")
+    # Next to the mount point, where an escaping link would end up
+    with open(str(tmpdir.join("secret")), "w") as f:
+        f.write("secret")
+
+    inside = {
+        "sub/up": "../foo/file",
+        "sub/slashes": "..//foo/file",
+        "sub/deep/up2": "../../foo/file",
+        "sub/deep/dots": "./.././../foo/file",
+    }
+    blocked = {
+        "out": "../secret",
+        "sub/out": "../../secret",
+        "sub/deep/out": "../../../secret",
+        "sub/deep/out_dir": "../../..",
+        # The server can point any component elsewhere, here back to the root
+        "chain": "self/../secret",
+        "chain2": "self/self/self/../../../secret",
+        "sub/chain": "../self/../secret",
+        "sub/up_twice": "root/../secret",
+        # Stays inside, but only if "sub" is a real directory
+        "sub/back": "../sub/../foo/file",
+    }
+    os.symlink(".", pjoin(src_dir, "self"))
+    os.symlink("..", pjoin(src_dir, "sub", "root"))
+    for name, target in {**inside, **blocked}.items():
+        os.symlink(target, pjoin(src_dir, name))
+
+    with _sshfs_mount(src_dir, mnt_dir, ["contain_symlinks"]):
+        for name, target in inside.items():
+            assert os.readlink(pjoin(mnt_dir, name)) == target
+            with open(pjoin(mnt_dir, name)) as f:
+                assert f.read() == "hello"
+        assert "foo" in os.listdir(pjoin(mnt_dir, "sub", "root"))
+
+        for name in blocked:
+            for func in (os.readlink, os.stat, open):
+                with pytest.raises(OSError) as exc_info:
+                    func(pjoin(mnt_dir, name))
+                assert exc_info.value.errno == errno.EPERM, name
+
+    # Naming the default must not change it
+    for options in ([], ["no_contain_symlinks"]):
+        with _sshfs_mount(src_dir, mnt_dir, options):
+            for name, target in {**inside, **blocked}.items():
+                assert os.readlink(pjoin(mnt_dir, name)) == target
+
+
+def test_contain_symlinks_report(tmpdir, capfd) -> None:
+    """The first blocked symlink is reported, with its name escaped."""
+
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+    _check_ssh_localhost()
+
+    mnt_dir = str(tmpdir.mkdir("mnt"))
+    src_dir = str(tmpdir.mkdir("src"))
+
+    os.symlink("/etc/passwd", pjoin(src_dir, "new\nline"))
+    os.symlink("file", pjoin(src_dir, "safe"))
+
+    with _sshfs_mount(src_dir, mnt_dir, ["contain_symlinks"]):
+        assert os.readlink(pjoin(mnt_dir, "safe")) == "file"
+        for _ in range(2):
+            with pytest.raises(OSError) as exc_info:
+                os.readlink(pjoin(mnt_dir, "new\nline"))
+            assert exc_info.value.errno == errno.EPERM
+
+    err = capfd.readouterr().err
+    assert err.count("blocked symlink") == 1
+    assert f"blocked symlink {os.path.realpath(mnt_dir)}/new\\nline, " in err
+    assert "-o contain_symlinks" in err
+    assert "-o no_contain_symlinks" in err
+
+
+def test_contain_symlinks_rename(tmpdir, capfd) -> None:
+    """A symlink is checked again after its directory moved up."""
+
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+    _check_ssh_localhost()
+
+    mnt_dir = str(tmpdir.mkdir("mnt"))
+    src_dir = str(tmpdir.mkdir("src"))
+
+    os.makedirs(pjoin(src_dir, "a", "b"))
+    with open(pjoin(src_dir, "file"), "w") as f:
+        f.write("hello")
+    os.symlink("../../file", pjoin(src_dir, "a", "b", "link"))
+
+    with _sshfs_mount(src_dir, mnt_dir, ["contain_symlinks"]):
+        with open(pjoin(mnt_dir, "a", "b", "link")) as f:
+            assert f.read() == "hello"
+
+        os.rename(pjoin(mnt_dir, "a", "b"), pjoin(mnt_dir, "b"))
+        for func in (os.readlink, open):
+            with pytest.raises(OSError) as exc_info:
+                func(pjoin(mnt_dir, "b", "link"))
+            assert exc_info.value.errno == errno.EPERM
+
+
+def test_contain_symlinks_subdir_module(tmpdir, capfd) -> None:
+    """With the subdir module sshfs sees longer paths than the mount has."""
+
+    capfd.register_output(r"^Warning: Permanently added 'localhost' .+", count=0)
+    _check_ssh_localhost()
+
+    mnt_dir = str(tmpdir.mkdir("mnt"))
+    src_dir = str(tmpdir.mkdir("src"))
+
+    os.makedirs(pjoin(src_dir, "sub"))
+    with open(pjoin(src_dir, "sub", "file"), "w") as f:
+        f.write("hello")
+    os.symlink("file", pjoin(src_dir, "sub", "safe"))
+    os.symlink("../secret", pjoin(src_dir, "sub", "out"))
+
+    # Skip the normal exit: with a module loaded, libfuse leaks memory and
+    # 3.10 can crash in fuse_fs_destroy()
+    with _sshfs_mount(src_dir, mnt_dir,
+                      ["contain_symlinks", "modules=subdir,subdir=/sub"],
+                      kill=True):
+        with open(pjoin(mnt_dir, "safe")) as f:
+            assert f.read() == "hello"
+        with pytest.raises(OSError) as exc_info:
+            os.readlink(pjoin(mnt_dir, "out"))
+        assert exc_info.value.errno == errno.EPERM
 
 
 def test_contain_symlinks_option_precedence(tmpdir, capfd) -> None:

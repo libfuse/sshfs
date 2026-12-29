@@ -40,6 +40,11 @@ By default, only the mounting user will be able to access the filesystem. Access
 users can be enabled by passing ``-o allow_other``. In this case you most likely also
 want to use ``-o default_permissions``.
 
+By default, symlinks are not checked. They are followed on your computer, so they can point
+at your local files. If you don't trust the server and everyone who can change its files,
+add ``-o contain_symlinks`` to the command line, or ``contain_symlinks`` to the options in
+``/etc/fstab``. This check was on by default in sshfs 3.7.6 and 3.7.7.
+
 It is recommended to run SSHFS as regular user (not as root).  For this to work the
 mountpoint must be owned by the user.  If username is omitted SSHFS will use the local
 username. If the directory is omitted, SSHFS will mount the (remote) home directory.  If
@@ -174,24 +179,56 @@ Options
 
 -o transform_symlinks
    transform absolute symlinks on remote side to relative
-   symlinks. This means that if e.g. on the server side
-   ``/foo/bar/com`` is a symlink to ``/foo/blub``, SSHFS will
-   transform the link target to ``../blub`` on the client side.
+   symlinks. This means that if e.g. ``host:/foo`` is mounted and on
+   the server side ``/foo/bar/com`` is a symlink to ``/foo/blub``,
+   SSHFS will transform the link target to ``../blub`` on the client
+   side.
 
 -o contain_symlinks
-   reject symlink targets that are absolute or contain ``..``
-   components.  When a blocked symlink is encountered, readlink
-   returns EPERM.  This is enabled by default to prevent a
-   malicious server from inducing local file reads or writes
-   through crafted symlink targets.  Note that this is stricter
-   than ``transform_symlinks``: the two options should not normally
-   be combined, since transformed results often contain ``..``
-   and would be rejected by containment.
+   reject symlink targets that are absolute or could leave the mount
+   through ``..``. This is off by default, but was on by default in
+   sshfs 3.7.6 and 3.7.7. Use it, on the command line or in
+   ``/etc/fstab``, when you don't trust the server and everyone who
+   can change its files: without it, symlinks are resolved on the
+   client, so a malicious server can induce local file reads or writes
+   through crafted symlink targets. When a blocked symlink is
+   encountered, readlink returns EPERM, and the first one is reported
+   on stderr, or in the system log when sshfs runs in the background.
+
+   A relative target may start with ``..`` components as long as
+   they stay inside the mount.  ``..`` after a component other than
+   ``.`` or ``..`` is rejected, because the server could make that
+   component a symlink, and with ``-o modules=...`` every ``..`` is
+   rejected.  ``-o modules=iconv`` converts targets after this check, so
+   don't rely on it there.  Combine this with ``transform_symlinks`` to also use
+   absolute symlinks that point into the mounted directory.  It must
+   then be given as an absolute path, written the same way as in the
+   links, and a symlink to the mounted directory itself may still be
+   rejected.
+
+   This doesn't protect a subdirectory of the mount that is
+   bind-mounted elsewhere, for example into a container.  Mount that
+   directory with its own sshfs instead.  A symlink can also leave the
+   mount if a directory is moved locally while the symlink is being
+   followed.
 
 -o no_contain_symlinks
-   disable symlink containment and allow all symlink targets
-   through unchanged, including absolute paths and paths
-   containing ``..``.  Only use this with fully trusted servers.
+   disable symlink containment, so that absolute targets and targets
+   containing ``..`` are not rejected.  This is the default (matching
+   NFS, CephFS, and 9p); the option overrides an earlier
+   ``contain_symlinks`` and remains accepted for compatibility with
+   sshfs 3.7.6 and 3.7.7.  Only rely on this with trusted servers.
+
+   A backup tool that stores symlinks as symlinks has to read them,
+   but not to follow them.  With ``-o nosymfollow`` links can still be
+   read, but the kernel refuses to follow any symlink on that mount.
+   To back up an untrusted server, make a separate mount with
+   ``nosymfollow`` and without ``contain_symlinks``, ``transform_symlinks`` or
+   ``follow_symlinks``, so that the link targets stay as they are on
+   the server.  ``nosymfollow`` needs Linux 5.10 and libfuse 3.17 or
+   later.  Older kernels may ignore it, so check that it is listed for
+   the mount in ``/proc/self/mountinfo`` before each backup, and stop
+   if it isn't.
 
 -o follow_symlinks
    follow symlinks on the server, i.e. present them as regular
@@ -400,6 +437,9 @@ Mounting from /etc/fstab
 To mount an SSHFS filesystem from ``/etc/fstab``, simply use ``sshfs``
 as the file system type. (For backwards compatibility, you may also
 use ``fuse.sshfs``).
+
+For a server you don't trust, add ``contain_symlinks`` to the mount options,
+see ``-o contain_symlinks`` under `Options`_.
 
 
 See also
