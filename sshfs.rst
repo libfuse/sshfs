@@ -344,7 +344,8 @@ Attributes of symbolic links
 
 Changing the owner or timestamps of a symbolic link needs a server with the
 *lsetstat* extension, such as OpenSSH 8.0 or later. With any other server, the
-change reaches what the link points to. Where the server can't change the mode
+change reaches what the link points to, except that setting only one of the two
+timestamps changes nothing. Where the server can't change the mode
 of a link, or denies permission to change a link's owner, group or timestamps,
 SSHFS leaves the link as it is and reports success, so ``chown -h`` can succeed
 although the owner stays the same.
