@@ -4485,13 +4485,13 @@ static char *find_base_path(void)
 			for (; *s != ']'; s++) {
 				if (!*s) {
 					fprintf(stderr,	"missing ']' in hostname\n");
-					exit(1);
+					return NULL;
 				}
 				*d++ = *s;
 			}
 			if (s[1] != ':') {
 				fprintf(stderr, "missing ':' after hostname\n");
-				exit(1);
+				return NULL;
 			}
 		} else {
 			*d++ = *s;
@@ -4503,7 +4503,7 @@ static char *find_base_path(void)
 
 	if (sshfs.host[0] == '-') {
 		fprintf(stderr, "invalid hostname '%s'\n", sshfs.host);
-		exit(1);
+		return NULL;
 	}
 
 	return s;
@@ -4888,7 +4888,12 @@ int main(int argc, char *argv[])
 		sshfs.conns[i] = new_conn();
 
 	fsname = g_strdup(sshfs.host);
-	sshfs.base_path = g_strdup(find_base_path());
+	tmp = find_base_path();
+	if (!tmp) {
+		g_free(fsname);
+		exit(1);
+	}
+	sshfs.base_path = g_strdup(tmp);
 
 	if (sshfs.ssh_command)
 		set_ssh_command();
