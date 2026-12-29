@@ -271,6 +271,23 @@ individual files when seen through an SSHFS mount, i.e. they will
 appear to have different inodes and an *st_nlink* value of 1.
 
 
+The same file under two paths
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Copying or moving a file onto itself through a second path can empty or delete
+it, even if ``cp`` reports success. Tools such as ``cp``, ``mv``, ``install``
+and ``rsync --remove-source-files`` may fail to recognise that it is one file
+when the two paths are:
+
+* a local directory and an SSHFS mount of it,
+* two SSHFS mounts that show the same files,
+* or, inside one mount, two hardlinks, both sides of a bind mount on the
+  server, or a symlink and its target with ``-o follow_symlinks``.
+
+If you need an SSHFS mount in a second place, bind-mount the existing one there
+instead of mounting it again. Then these tools can recognise the file.
+
+
 Rename
 ~~~~~~
 
