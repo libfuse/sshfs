@@ -199,10 +199,11 @@ Options
    they stay inside the mount.  ``..`` after a component other than
    ``.`` or ``..`` is rejected, because the server could make that
    component a symlink, and with ``-o modules=...`` every ``..`` is
-   rejected.  Combine this with ``transform_symlinks`` to also use
+   rejected.  ``-o modules=iconv`` converts targets after this check, so
+   don't rely on it there.  Combine this with ``transform_symlinks`` to also use
    absolute symlinks that point into the mounted directory.  It must
    then be given as an absolute path, written the same way as in the
-   links, and a symlink to the mounted directory itself is still
+   links, and a symlink to the mounted directory itself may still be
    rejected.
 
    This doesn't protect a subdirectory of the mount that is
@@ -221,8 +222,8 @@ Options
    A backup tool that stores symlinks as symlinks has to read them,
    but not to follow them.  With ``-o nosymfollow`` links can still be
    read, but the kernel refuses to follow any symlink on that mount.
-   To back up an untrusted server, make a separate mount with this
-   option and without ``contain_symlinks``, ``transform_symlinks`` or
+   To back up an untrusted server, make a separate mount with
+   ``nosymfollow`` and without ``contain_symlinks``, ``transform_symlinks`` or
    ``follow_symlinks``, so that the link targets stay as they are on
    the server.  ``nosymfollow`` needs Linux 5.10 and libfuse 3.17 or
    later.  Older kernels may ignore it, so check that it is listed for

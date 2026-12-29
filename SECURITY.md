@@ -21,7 +21,7 @@ handling of an untrusted mount source (`[user@]host:[dir]`) or mountpoint.
 Options that turn off a protection or run a command you choose are not, such as
 `directport` and `ssh_command`. `-o contain_symlinks` is off by default, unlike
 in SSHFS 3.7.6 and 3.7.7. Symbolic links that point out of the mount are only
-in scope when it is on; without it they are passed on unchanged, as with NFS.
+in scope when it is on; without it they are passed on, as with NFS.
 Please report problems in OpenSSH, libfuse or macFUSE to those projects.
 
 ## Supported versions
