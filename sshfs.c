@@ -2985,10 +2985,11 @@ static int sshfs_chown(const char *path, uid_t uid, gid_t gid,
 		if (gid == sshfs.local_gid)
 			gid = sshfs.remote_gid;
 	}
-	if (sshfs.idmap == IDMAP_FILE && sshfs.r_uid_map)
+	/* -1 means "leave unchanged" and has no mapping */
+	if (sshfs.idmap == IDMAP_FILE && sshfs.r_uid_map && uid != (uid_t) -1)
 		if(translate_id(&uid, sshfs.r_uid_map) == -1)
 			return -EPERM;
-	if (sshfs.idmap == IDMAP_FILE && sshfs.r_gid_map)
+	if (sshfs.idmap == IDMAP_FILE && sshfs.r_gid_map && gid != (gid_t) -1)
 		if (translate_id(&gid, sshfs.r_gid_map) == -1)
 			return -EPERM;
 
