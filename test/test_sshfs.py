@@ -1226,8 +1226,13 @@ def test_symlink_atime_without_lsetstat(tmpdir, capfd):
         os.symlink("target", pjoin(src_dir, "link"))
         os.utime(pjoin(src_dir, "link"), (1000000,) * 2, follow_symlinks=False)
 
-        # Setting only the link's atime must leave both target times alone
-        subprocess.check_call(["touch", "-h", "-a", pjoin(mnt_dir, "link")])
+        # Setting only the link's atime must leave both target times alone.
+        # Not with touch, the one in Ubuntu 26.04 always sets both itself.
+        libc = ctypes.CDLL(None, use_errno=True)
+        # UTIME_NOW, UTIME_OMIT; AT_FDCWD, AT_SYMLINK_NOFOLLOW
+        times = (ctypes.c_long * 4)(0, (1 << 30) - 1, 0, (1 << 30) - 2)
+        link = os.fsencode(pjoin(mnt_dir, "link"))
+        assert libc.utimensat(-100, link, times, 0x100) == 0
         st = os.stat(target)
         assert (st.st_atime, st.st_mtime) == (2000000, 2000000)
     except BaseException:
