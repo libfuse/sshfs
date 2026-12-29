@@ -4965,6 +4965,25 @@ int main(int argc, char *argv[])
 	 */
 	res = ssh_connect();
 	if (res == -1) {
+#ifdef __FreeBSD__
+		/*
+		 * FreeBSD holds back every lookup of the mount point, the one
+		 * in unmount(2) included, until FUSE_INIT is answered: without
+		 * an answer fuse_unmount() takes 120 s.
+		 */
+		struct pollfd pfd = { .fd = fuse_session_fd(se),
+				      .events = POLLIN };
+		struct fuse_buf buf = { .mem = NULL };
+
+		sshfs.delay_connect = 1; /* don't connect in sshfs_init() */
+		/* there is no request if libfuse was told not to mount */
+		if (poll(&pfd, 1, 1000) > 0) {
+			fuse_session_reset(se); /* a signal may have ended it */
+			if (fuse_session_receive_buf(se, &buf) > 0)
+				fuse_session_process_buf(se, &buf);
+		}
+		free(buf.mem);
+#endif
 		fuse_unmount(fuse);
 		fuse_destroy(fuse);
 		exit(1);
