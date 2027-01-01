@@ -288,6 +288,7 @@ struct request {
 	struct timeval start;
 	void *data;
 	request_func end_func;
+	pid_t writer;	/* set by sshfs_write_begin() */
 	size_t len;
 	struct list_head list;
 	struct conn *conn;
@@ -297,6 +298,15 @@ struct sshfs_io {
 	int num_reqs;
 	pthread_cond_t finished;
 	int error;
+};
+
+/* A flush or fsync that waits for writes */
+struct write_waiter {
+	uint32_t last_id;	/* the newest write that it waits for */
+	int is_fsync;
+	pid_t pid;
+	int error;
+	struct list_head list;
 };
 
 struct read_req {
@@ -327,7 +337,12 @@ struct sshfs_file {
 	struct buffer handle;
 	struct list_head write_reqs;
 	pthread_cond_t write_finished;
-	int write_error;
+	struct list_head write_waiters;
+	/* errors that no waiter got: */
+	int write_error;	/* for the next flush or fsync */
+	int writer_error;	/* until fsync or a flush by this process */
+	pid_t writer;
+	int fsync_error;	/* of a second writer, until fsync */
 	struct read_chunk *readahead;
 	off_t next_pos;
 	int is_seq;
@@ -3240,6 +3255,7 @@ static int sshfs_open_common(const char *path, mode_t mode,
 
 	sf = g_new0(struct sshfs_file, 1);
 	list_init(&sf->write_reqs);
+	list_init(&sf->write_waiters);
 	pthread_cond_init(&sf->write_finished, NULL);
 	/* Assume random read after open */
 	sf->is_seq = 0;
@@ -3326,12 +3342,14 @@ static int sshfs_open(const char *path, struct fuse_file_info *fi)
 	return sshfs_open_common(path, 0, fi);
 }
 
-static int sshfs_flush(const char *path, struct fuse_file_info *fi)
+static int sshfs_wait_writes(struct fuse_file_info *fi, int is_fsync)
 {
-	int err;
 	struct sshfs_file *sf = get_sshfs_file(fi);
-	struct list_head write_reqs;
-	struct list_head *curr_list;
+	struct write_waiter self = {
+		.is_fsync = is_fsync,
+		.pid = fuse_get_context()->pid,
+	};
+	struct request *req;
 
 	if (!sshfs_file_is_conn(sf))
 		return -EIO;
@@ -3339,29 +3357,64 @@ static int sshfs_flush(const char *path, struct fuse_file_info *fi)
 	if (sshfs.sync_write)
 		return 0;
 
-	(void) path;
 	pthread_mutex_lock(&sshfs.lock);
-	if (!list_empty(&sf->write_reqs)) {
-		curr_list = sf->write_reqs.prev;
-		list_del(&sf->write_reqs);
-		list_init(&sf->write_reqs);
-		list_add(&write_reqs, curr_list);
-		while (!list_empty(&write_reqs))
-			pthread_cond_wait(&sf->write_finished, &sshfs.lock);
-	}
-	err = sf->write_error;
+	/*
+	 * Take the saved errors before waiting: those that are saved later
+	 * are for somebody else.
+	 *
+	 * A child process closing its copy of the descriptor may have got the
+	 * error first. The writer must still get it. On Linux, pid is that of
+	 * the thread, so a close by another thread is not recognized.
+	 */
+	self.error = sf->write_error;
 	sf->write_error = 0;
+	if (is_fsync || self.pid == sf->writer) {
+		if (!self.error)
+			self.error = sf->writer_error;
+		sf->writer_error = 0;
+	}
+	if (is_fsync) {
+		if (!self.error)
+			self.error = sf->fsync_error;
+		sf->fsync_error = 0;
+	}
+	if (!list_empty(&sf->write_reqs)) {
+		/*
+		 * Several processes can close or fsync the same open file at
+		 * once, and all of them must wait. The newest write is first
+		 * in the list; ignore those added while waiting.
+		 */
+		req = list_entry(sf->write_reqs.next, struct request, list);
+		self.last_id = req->id;
+		list_add(&self.list, &sf->write_waiters);
+		while (!list_empty(&sf->write_reqs)) {
+			req = list_entry(sf->write_reqs.prev, struct request,
+					 list);
+			if ((int32_t) (req->id - self.last_id) > 0)
+				break;
+			pthread_cond_wait(&sf->write_finished, &sshfs.lock);
+		}
+		list_del(&self.list);
+	}
 	pthread_mutex_unlock(&sshfs.lock);
-	return err;
+	return self.error;
+}
+
+static int sshfs_flush(const char *path, struct fuse_file_info *fi)
+{
+	(void) path;
+
+	return sshfs_wait_writes(fi, 0);
 }
 
 static int sshfs_fsync(const char *path, int isdatasync,
                        struct fuse_file_info *fi)
 {
 	int err;
+	(void) path;
 	(void) isdatasync;
 
-	err = sshfs_flush(path, fi);
+	err = sshfs_wait_writes(fi, 1);
 	if (err)
 		return err;
 
@@ -3682,26 +3735,62 @@ static int sshfs_read(const char *path, char *rbuf, size_t size, off_t offset,
 static void sshfs_write_begin(struct request *req)
 {
 	struct sshfs_file *sf = (struct sshfs_file *) req->data;
+	req->writer = fuse_get_context()->pid;
 	list_add(&req->list, &sf->write_reqs);
 	if (sf->ce)
 		sf->ce->pending_writes++;
 }
 
+/* Tell everybody who waits for this write, and save the error for the others */
+static void sshfs_write_failed(struct sshfs_file *sf, struct request *req,
+			       int err)
+{
+	struct list_head *curr;
+	int reported = 0;
+	int writer_told = 0;
+
+	for (curr = sf->write_waiters.next; curr != &sf->write_waiters;
+	     curr = curr->next) {
+		struct write_waiter *waiter =
+			list_entry(curr, struct write_waiter, list);
+
+		if ((int32_t) (req->id - waiter->last_id) > 0)
+			continue;
+		waiter->error = err;
+		reported = 1;
+		if (waiter->is_fsync || waiter->pid == req->writer)
+			writer_told = 1;
+	}
+	if (!reported)
+		sf->write_error = err;
+	if (writer_told)
+		return;
+	if (!sf->writer_error || sf->writer == req->writer) {
+		sf->writer_error = err;
+		sf->writer = req->writer;
+	} else {
+		sf->fsync_error = err;
+	}
+}
+
 static void sshfs_write_end(struct request *req)
 {
+	int err = 0;
 	uint32_t serr;
 	struct sshfs_file *sf = (struct sshfs_file *) req->data;
 
 	if (req->error)
-		sf->write_error = req->error;
+		err = req->error;
 	else if (req->replied) {
 		if (req->reply_type != SSH_FXP_STATUS) {
 			fprintf(stderr, "protocol error\n");
 		} else if (buf_get_uint32(&req->reply, &serr) != -1 &&
 			serr != SSH_FX_OK) {
-			sf->write_error = -EIO;
+			err = -EIO;
 		}
 	}
+	if (err)
+		sshfs_write_failed(sf, req, err);
 	list_del(&req->list);
 	if (sf->ce)
 		sf->ce->pending_writes--;
