@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from os.path import join as pjoin
 
 import pytest
@@ -40,6 +40,7 @@ pytestmark = fuse_test_marker()
 #   fail  failure
 #   hold  not until the mode changes
 #   lag   success, but only once the next WRITE has arrived
+#   fail N  failure for the Nth WRITE, the others not until the mode changes
 SFTP_SERVER = r'''#!/usr/bin/env python3
 import os, select, struct
 
@@ -50,13 +51,18 @@ VERSION, STATUS, HANDLE, ATTRS = 2, 101, 102, 105
 OK, NO_SUCH_FILE, FAILURE, UNSUPPORTED = 0, 2, 4, 8
 
 size = 0
-held = []  # ids of the unanswered WRITEs
+writes = []  # ids of all WRITEs
+held = []  # ids of the unanswered ones
 
 
 def recv(n):
     data = b""
     while len(data) < n:
-        chunk = os.read(0, n - len(data))
+        try:
+            chunk = os.read(0, n - len(data))
+        except OSError:
+            # sshfs has exited without reading the last reply
+            chunk = b""
         if not chunk:
             os._exit(0)
         data += chunk
@@ -101,6 +107,12 @@ def attrs(path):
 def answer_writes():
     with open(os.environ["SFTP_MODE"]) as fh:
         mode = fh.read()
+    if mode.startswith("fail "):
+        for req_id in writes[int(mode[5:]) - 1 :][:1]:
+            if req_id in held:
+                held.remove(req_id)
+                send(STATUS, req_id + status(FAILURE)[1])
+        return
     keep = {"hold": len(held), "lag": 1}.get(mode, 0)
     while len(held) > keep:
         kind, payload = status(FAILURE if mode == "fail" else OK)
@@ -110,6 +122,7 @@ def answer_writes():
 while True:
     while not select.select([0], [], [], 0.01)[0]:
         answer_writes()
+    answer_writes()
     packet = recv(struct.unpack(">I", recv(4))[0])
     kind, body = packet[0], packet[1:]
     if kind == INIT:
@@ -119,6 +132,7 @@ while True:
     if kind == WRITE:
         offset, length = struct.unpack_from(">QI", get_string(body)[1])
         size = max(size, offset + length)
+        writes.append(req_id)
         held.append(req_id)
         answer_writes()
         continue
@@ -175,6 +189,9 @@ def faulty_mount(tmpdir, opts=()):
     try:
         wait_for_mount(mount_process, mnt_dir)
         yield pjoin(mnt_dir, "file"), set_mode
+        # else the unmount may drop the last RELEASE, which LeakSanitizer reports
+        with suppress(OSError):
+            os.statvfs(mnt_dir)
     except BaseException:
         # a process may still wait for a reply, and could not be killed
         mount_process.kill()
@@ -243,6 +260,83 @@ def test_close_does_not_wait_for_later_writes(tmpdir):
         assert closer.done()
         set_mode("ok")
         os.close(fd)
+
+
+def wait_for_replies(tmpdir):
+    """Returns once sshfs has got the replies that set_mode() has allowed"""
+
+    assert result(os.stat, tmpdir.join("mnt", "missing")) == errno.ENOENT
+
+
+@contextmanager
+def two_writers(tmpdir):
+    """Yields (two functions that run a call in a thread of their own, fd, set_mode)
+
+    FUSE tells sshfs the ID of the thread, so they are like two processes.
+    """
+
+    with ThreadPoolExecutor(1) as a, ThreadPoolExecutor(1) as b:
+        with faulty_mount(tmpdir) as (path, set_mode):
+            set_mode("hold")
+            fd = os.open(path, os.O_WRONLY)
+            yield (
+                lambda *args: a.submit(result, *args),
+                lambda *args: b.submit(result, *args),
+                fd,
+                set_mode,
+            )
+            os.close(fd)
+
+
+@reports_each_close
+def test_close_ignores_failure_of_later_write(tmpdir):
+    """A close gets only the failures of writes that were sent before it."""
+
+    with two_writers(tmpdir) as (a, b, fd, set_mode):
+        assert a(os.write, fd, b"x").result(20) == 0
+        closer = a(close_copy, fd)
+        assert not wait([closer], 0.5).done
+        set_mode("fail 2")
+        assert b(os.write, fd, b"x").result(20) == 0
+        wait_for_replies(tmpdir)
+        assert not closer.done()
+        set_mode("ok")
+        assert closer.result(20) == 0
+        assert b(close_copy, fd).result(20) == errno.EIO
+        assert b(os.fsync, fd).result(20) == 0
+
+
+@reports_each_close
+@pytest.mark.parametrize("report", [os.fsync, close_copy])
+def test_close_leaves_error_of_other_writer(tmpdir, report):
+    """Both writers get an error, also if the close of one waits for both."""
+
+    with two_writers(tmpdir) as (a, b, fd, set_mode):
+        assert a(os.write, fd, b"x").result(20) == 0
+        assert b(os.write, fd, b"x").result(20) == 0
+        set_mode("fail 1")
+        wait_for_replies(tmpdir)
+        closer = a(close_copy, fd)
+        assert not wait([closer], 0.5).done
+        set_mode("fail 2")
+        assert closer.result(20) == errno.EIO
+        set_mode("ok")
+        assert b(report, fd).result(20) == errno.EIO
+        assert b(os.fsync, fd).result(20) == 0
+
+
+@reports_each_close
+def test_fsync_reports_error_of_second_writer(tmpdir):
+    """If two writes have failed before the first close, fsync() knows both."""
+
+    with two_writers(tmpdir) as (a, b, fd, set_mode):
+        assert a(os.write, fd, b"x").result(20) == 0
+        assert b(os.write, fd, b"x").result(20) == 0
+        set_mode("fail")
+        wait_for_replies(tmpdir)
+        assert a(close_copy, fd).result(20) == errno.EIO
+        assert b(os.fsync, fd).result(20) == errno.EIO
+        assert b(os.fsync, fd).result(20) == 0
 
 
 def nobody(fd):
